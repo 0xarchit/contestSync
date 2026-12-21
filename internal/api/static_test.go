@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -16,7 +17,15 @@ func TestStaticServer(t *testing.T) {
 			ModTime: now,
 		},
 		"index.html": &fstest.MapFile{
-			Data:    []byte("<h1>Hello</h1>"),
+			Data:    []byte(`<link rel="stylesheet" href="style.bundle.css" /><script src="app.bundle.js"></script><h1>Hello</h1>`),
+			ModTime: now,
+		},
+		"app.bundle.js": &fstest.MapFile{
+			Data:    []byte("console.log('bundle')"),
+			ModTime: now,
+		},
+		"style.bundle.css": &fstest.MapFile{
+			Data:    []byte("body {}"),
 			ModTime: now,
 		},
 	}
@@ -48,5 +57,32 @@ func TestStaticServer(t *testing.T) {
 	resp2 := w2.Result()
 	if resp2.StatusCode != http.StatusNotModified {
 		t.Errorf("expected 304, got %d", resp2.StatusCode)
+	}
+}
+
+func TestStaticServerVersionsBundleReferences(t *testing.T) {
+	mockFS := fstest.MapFS{
+		"index.html": &fstest.MapFile{
+			Data: []byte(`<link rel="stylesheet" href="style.bundle.css" /><script src="app.bundle.js"></script>`),
+		},
+		"app.bundle.js":    &fstest.MapFile{Data: []byte("console.log('bundle')")},
+		"style.bundle.css": &fstest.MapFile{Data: []byte("body {}")},
+	}
+
+	server, err := NewStaticServer(mockFS)
+	if err != nil {
+		t.Fatalf("failed to create static server: %v", err)
+	}
+
+	for _, target := range []string{"/", "/index.html"} {
+		w := httptest.NewRecorder()
+		server.ServeHTTP(w, httptest.NewRequest("GET", target, nil))
+		body := w.Body.String()
+		if w.Result().StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 for %s, got %d", target, w.Result().StatusCode)
+		}
+		if !strings.Contains(body, "app.bundle.js?v=") || !strings.Contains(body, "style.bundle.css?v=") {
+			t.Errorf("expected versioned bundle references for %s, got %q", target, body)
+		}
 	}
 }
