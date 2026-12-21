@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/base32"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -14,14 +15,34 @@ import (
 	"time"
 
 	"github.com/0xarchit/contestsync/internal/auth"
+	"github.com/0xarchit/contestsync/internal/observability"
 	"github.com/0xarchit/contestsync/models"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 	"golang.org/x/oauth2"
 	"google.golang.org/api/calendar/v3"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
 )
+
+// ErrAlreadySyncing means another process holds the lock for this user. It is
+// not a failure: the caller should drop the duplicate task instead of retrying.
+var ErrAlreadySyncing = errors.New("user already syncing")
+
+const syncLockTTL = 15 * time.Minute
+
+// releaseSyncLockScript deletes the lock only if this worker still owns it, so
+// a lock that expired and was re-acquired elsewhere is never released by the
+// original (slow) worker.
+var releaseSyncLockScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return redis.call("DEL", KEYS[1])
+end
+return 0
+`)
 
 type Syncer struct {
 	DB              *pgxpool.Pool
@@ -29,31 +50,65 @@ type Syncer struct {
 	AuthProvider    *auth.Provider
 	EncryptionKey   []byte
 	Valkey          *redis.Client
+	OTel            *observability.OTelMetrics
 	OnTelegramEvent func(event, details string)
 	syncingUsers    sync.Map
 }
 
-func (s *Syncer) SyncUser(ctx context.Context, userID int) (retErr error) {
+func (s *Syncer) writePool() *pgxpool.Pool {
+	if s.DB != nil {
+		return s.DB
+	}
+	return s.ReadDB
+}
+
+func (s *Syncer) readPool() *pgxpool.Pool {
+	if s.ReadDB != nil {
+		return s.ReadDB
+	}
+	return s.DB
+}
+
+func (s *Syncer) acquireUserLock(ctx context.Context, userID int) (func(), error) {
 	if s.Valkey != nil {
-		lockKey := fmt.Sprintf("lock:sync:%d", userID)
-		ok, err := s.Valkey.SetNX(ctx, lockKey, "1", 5*time.Minute).Result()
+		lockKey := models.SyncLockKey(userID)
+		owner := uuid.NewString()
+		ok, err := s.Valkey.SetNX(ctx, lockKey, owner, syncLockTTL).Result()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if !ok {
-			return fmt.Errorf("user already syncing")
+			return nil, ErrAlreadySyncing
 		}
-		defer func() {
-			if err := s.Valkey.Del(context.Background(), lockKey).Err(); err != nil {
-				slog.Error("failed to release valkey lock", "user_id", userID, "error", err)
+		return func() {
+			releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := releaseSyncLockScript.Run(releaseCtx, s.Valkey, []string{lockKey}, owner).Err(); err != nil {
+				slog.Error("failed to release sync lock", "user_id", userID, "error", err)
 			}
-		}()
-	} else {
-		if _, loaded := s.syncingUsers.LoadOrStore(userID, true); loaded {
-			return fmt.Errorf("user already syncing")
-		}
-		defer s.syncingUsers.Delete(userID)
+		}, nil
 	}
+
+	if _, loaded := s.syncingUsers.LoadOrStore(userID, true); loaded {
+		return nil, ErrAlreadySyncing
+	}
+	return func() { s.syncingUsers.Delete(userID) }, nil
+}
+
+func (s *Syncer) SyncUser(ctx context.Context, userID int) (retErr error) {
+	started := time.Now()
+
+	// Bound the whole sync so a hung Google call cannot hold the user lock or
+	// a worker slot forever. The budget stays below the lock TTL so the lock
+	// cannot expire while this run is still working.
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+
+	release, err := s.acquireUserLock(ctx, userID)
+	if err != nil {
+		return err
+	}
+	defer release()
 
 	var cachedUser models.CachedUser
 	cacheKey := models.UserCacheKey(userID)
@@ -71,11 +126,10 @@ func (s *Syncer) SyncUser(ctx context.Context, userID int) (retErr error) {
 	if !cacheFound {
 		var dbCalendarID sql.NullString
 		var dbEncryptedRefreshToken string
-		dbPool := s.ReadDB
-		if dbPool == nil {
-			dbPool = s.DB
-		}
-		err := dbPool.QueryRow(ctx, "SELECT id, google_id, email, calendar_id, use_dedicated, platforms, refresh_token FROM users WHERE id = $1", userID).Scan(
+		// The user row (including the refresh token) may have just been
+		// written by the OAuth callback: read it from the primary to avoid
+		// replica lag.
+		err := s.writePool().QueryRow(ctx, "SELECT id, google_id, email, calendar_id, use_dedicated, platforms, refresh_token FROM users WHERE id = $1", userID).Scan(
 			&cachedUser.ID, &cachedUser.GoogleID, &cachedUser.Email, &dbCalendarID, &cachedUser.UseDedicated, &cachedUser.Platforms, &dbEncryptedRefreshToken,
 		)
 		if err != nil {
@@ -105,18 +159,31 @@ func (s *Syncer) SyncUser(ctx context.Context, userID int) (retErr error) {
 	encryptedRefreshToken := cachedUser.RefreshToken
 	platforms := cachedUser.Platforms
 
-	s.DB.Exec(ctx, "UPDATE users SET sync_status = 'syncing' WHERE id = $1", userID)
+	if _, err := s.writePool().Exec(ctx, "UPDATE users SET sync_status = 'syncing' WHERE id = $1", userID); err != nil {
+		slog.Error("failed to mark sync status as syncing", "user_id", userID, "error", err)
+	}
 
 	defer func() {
 		status := "success"
 		if retErr != nil {
 			status = "failed"
 		}
-		s.DB.Exec(context.Background(), "UPDATE users SET sync_status = $1, last_sync_at = NOW() WHERE id = $2", status, userID)
+		if _, err := s.writePool().Exec(context.Background(), "UPDATE users SET sync_status = $1, last_sync_at = NOW() WHERE id = $2", status, userID); err != nil {
+			slog.Error("failed to persist final sync status", "user_id", userID, "error", err)
+		}
 		if s.Valkey != nil {
-			cacheKey := fmt.Sprintf("user:last_sync_at:%d", userID)
+			cacheKey := models.LastSyncCacheKey(userID)
 			if err := s.Valkey.Set(context.Background(), cacheKey, time.Now().Format(time.RFC3339), 1*time.Hour).Err(); err != nil {
 				slog.Error("failed to update last sync time cache", "user_id", userID, "error", err)
+			}
+		}
+		if s.OTel != nil {
+			attrs := metric.WithAttributes(attribute.String("status", status))
+			if s.OTel.SyncCounter != nil {
+				s.OTel.SyncCounter.Add(context.Background(), 1, attrs)
+			}
+			if s.OTel.SyncDurationHistogram != nil {
+				s.OTel.SyncDurationHistogram.Record(context.Background(), time.Since(started).Seconds(), attrs)
 			}
 		}
 		if s.OnTelegramEvent != nil {
@@ -145,7 +212,9 @@ func (s *Syncer) SyncUser(ctx context.Context, userID int) (retErr error) {
 	}
 
 	tokenSource := s.AuthProvider.Config.TokenSource(ctx, &oauth2.Token{RefreshToken: refreshToken})
-	srv, err := calendar.NewService(ctx, option.WithTokenSource(tokenSource))
+	oauthClient := oauth2.NewClient(ctx, tokenSource)
+	oauthClient.Timeout = 60 * time.Second
+	srv, err := calendar.NewService(ctx, option.WithHTTPClient(oauthClient))
 	if err != nil {
 		return err
 	}
@@ -176,15 +245,18 @@ func (s *Syncer) SyncUser(ctx context.Context, userID int) (retErr error) {
 				if deleted, syncErr := s.handleSyncError(ctx, userID, err); deleted {
 					return syncErr
 				}
-				slog.Error("failed to create dedicated calendar", "user_id", userID, "error", err)
-			} else {
-				user.CalendarID = createdCal.Id
-				s.DB.Exec(ctx, "UPDATE users SET calendar_id = $1 WHERE id = $2", createdCal.Id, userID)
-				if s.Valkey != nil {
-					cacheKey := models.UserCacheKey(userID)
-					if err := s.Valkey.Del(ctx, cacheKey).Err(); err != nil {
-						slog.Error("failed to invalidate user cache after calendar creation", "user_id", userID, "error", err)
-					}
+				// Do not silently sync to the primary calendar when the user
+				// asked for a dedicated one; retry the task instead.
+				return fmt.Errorf("failed to create dedicated calendar: %w", err)
+			}
+			user.CalendarID = createdCal.Id
+			if _, dbErr := s.writePool().Exec(ctx, "UPDATE users SET calendar_id = $1 WHERE id = $2", createdCal.Id, userID); dbErr != nil {
+				slog.Error("failed to persist dedicated calendar id", "user_id", userID, "calendar_id", createdCal.Id, "error", dbErr)
+			}
+			if s.Valkey != nil {
+				cacheKey := models.UserCacheKey(userID)
+				if err := s.Valkey.Del(ctx, cacheKey).Err(); err != nil {
+					slog.Error("failed to invalidate user cache after calendar creation", "user_id", userID, "error", err)
 				}
 			}
 		}
@@ -195,11 +267,8 @@ func (s *Syncer) SyncUser(ctx context.Context, userID int) (retErr error) {
 		selectedPlatforms[p] = true
 	}
 
-	dbPoolRead := s.ReadDB
-	if dbPoolRead == nil {
-		dbPoolRead = s.DB
-	}
-	delRows, delErr := dbPoolRead.Query(ctx, "SELECT se.contest_id, se.google_event_id, c.platform FROM synced_events se JOIN contests c ON se.contest_id = c.id WHERE se.user_id = $1", userID)
+	anyDeleted := false
+	delRows, delErr := s.readPool().Query(ctx, "SELECT se.contest_id, se.google_event_id, c.platform FROM synced_events se JOIN contests c ON se.contest_id = c.id WHERE se.user_id = $1", userID)
 	if delErr != nil {
 		slog.Error("failed to query synced events for unselected platform cleanup", "user_id", userID, "error", delErr)
 	} else {
@@ -237,11 +306,16 @@ func (s *Syncer) SyncUser(ctx context.Context, userID int) (retErr error) {
 				if gErr, ok := err.(*googleapi.Error); ok && gErr.Code == http.StatusNotFound {
 					slog.Info("google event already deleted for unselected platform", "user_id", userID, "event_id", item.googleEventID)
 				} else {
+					// Keep the DB row so the deletion is retried on the next sync
+					// instead of leaving an orphan event in Google Calendar.
 					slog.Error("failed to delete google event for unselected platform", "user_id", userID, "event_id", item.googleEventID, "error", err)
+					continue
 				}
 			}
-			if _, dbErr := s.DB.Exec(ctx, "DELETE FROM synced_events WHERE user_id = $1 AND contest_id = $2", userID, item.contestID); dbErr != nil {
+			if _, dbErr := s.writePool().Exec(ctx, "DELETE FROM synced_events WHERE user_id = $1 AND contest_id = $2", userID, item.contestID); dbErr != nil {
 				slog.Error("failed to delete synced event from DB for unselected platform", "user_id", userID, "contest_id", item.contestID, "error", dbErr)
+			} else {
+				anyDeleted = true
 			}
 		}
 	}
@@ -265,11 +339,7 @@ func (s *Syncer) SyncUser(ctx context.Context, userID int) (retErr error) {
 			syncedMap[cid] = true
 		}
 	} else {
-		dbPoolRead := s.ReadDB
-		if dbPoolRead == nil {
-			dbPoolRead = s.DB
-		}
-		rows, err := dbPoolRead.Query(ctx, "SELECT contest_id FROM synced_events WHERE user_id = $1", userID)
+		rows, err := s.readPool().Query(ctx, "SELECT contest_id FROM synced_events WHERE user_id = $1", userID)
 		if err == nil {
 			defer rows.Close()
 			for rows.Next() {
@@ -314,11 +384,7 @@ func (s *Syncer) SyncUser(ctx context.Context, userID int) (retErr error) {
 		}
 
 		if len(missedPlatforms) > 0 {
-			dbPoolRead := s.ReadDB
-			if dbPoolRead == nil {
-				dbPoolRead = s.DB
-			}
-			dbRows, err := dbPoolRead.Query(ctx, "SELECT id, name, url, start_time, end_time, platform FROM contests WHERE platform = ANY($1) AND start_time > NOW()", missedPlatforms)
+			dbRows, err := s.readPool().Query(ctx, "SELECT id, name, url, start_time, end_time, platform FROM contests WHERE platform = ANY($1) AND start_time > NOW()", missedPlatforms)
 			if err != nil {
 				return err
 			}
@@ -348,11 +414,7 @@ func (s *Syncer) SyncUser(ctx context.Context, userID int) (retErr error) {
 			}
 		}
 	} else {
-		dbPoolRead := s.ReadDB
-		if dbPoolRead == nil {
-			dbPoolRead = s.DB
-		}
-		rows, err := dbPoolRead.Query(ctx, "SELECT id, name, url, start_time, end_time, platform FROM contests WHERE platform = ANY($1) AND start_time > NOW()", platforms)
+		rows, err := s.readPool().Query(ctx, "SELECT id, name, url, start_time, end_time, platform FROM contests WHERE platform = ANY($1) AND start_time > NOW()", platforms)
 		if err != nil {
 			return err
 		}
@@ -370,6 +432,7 @@ func (s *Syncer) SyncUser(ctx context.Context, userID int) (retErr error) {
 	}
 
 	anySynced := false
+	var eventErrs []error
 	for _, c := range contests {
 		if syncedMap[c.ID] {
 			continue
@@ -434,38 +497,45 @@ func (s *Syncer) SyncUser(ctx context.Context, userID int) (retErr error) {
 					}
 				}
 				if updErr == nil {
-					_, dbErr := s.DB.Exec(ctx, "INSERT INTO synced_events (user_id, contest_id, google_event_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", userID, c.ID, detID)
+					_, dbErr := s.writePool().Exec(ctx, "INSERT INTO synced_events (user_id, contest_id, google_event_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", userID, c.ID, detID)
 					if dbErr != nil {
 						slog.Error("failed to save synced event on restored conflict", "user_id", userID, "contest_id", c.ID, "error", dbErr)
+						eventErrs = append(eventErrs, dbErr)
 					} else {
 						anySynced = true
 					}
 					continue
 				}
 				slog.Error("failed to update event on conflict", "user_id", userID, "contest_id", c.ID, "error", updErr)
+				eventErrs = append(eventErrs, updErr)
 			}
 			if deleted, syncErr := s.handleSyncError(ctx, userID, err); deleted {
 				return syncErr
 			}
 			slog.Error("failed to insert event", "user_id", userID, "contest_id", c.ID, "error", err)
+			eventErrs = append(eventErrs, err)
 			continue
 		}
 
-		_, err = s.DB.Exec(ctx, "INSERT INTO synced_events (user_id, contest_id, google_event_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", userID, c.ID, res.Id)
+		_, err = s.writePool().Exec(ctx, "INSERT INTO synced_events (user_id, contest_id, google_event_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", userID, c.ID, res.Id)
 		if err != nil {
 			slog.Error("failed to save synced event", "user_id", userID, "contest_id", c.ID, "error", err)
+			eventErrs = append(eventErrs, err)
 		} else {
 			anySynced = true
 		}
 	}
 
-	if anySynced && s.Valkey != nil {
+	if (anySynced || anyDeleted) && s.Valkey != nil {
 		cacheKeySE := models.SyncedEventsCacheKey(userID)
 		if err := s.Valkey.Del(ctx, cacheKeySE).Err(); err != nil {
 			slog.Error("failed to invalidate synced events cache", "user_id", userID, "error", err)
 		}
 	}
 
+	if len(eventErrs) > 0 {
+		return fmt.Errorf("sync finished with %d event error(s): %w", len(eventErrs), errors.Join(eventErrs...))
+	}
 	return nil
 }
 
@@ -475,23 +545,48 @@ func GenerateDeterministicEventID(googleID string, contestID string) string {
 	return strings.ToLower(base32.HexEncoding.WithPadding(base32.NoPadding).EncodeToString(hasher.Sum(nil)))
 }
 
+// isRevokedCredentialError reports whether err definitively means the stored
+// OAuth grant is gone. Substring matching on "invalid_grant" used to delete
+// accounts for transient or misconfiguration errors that merely mentioned it.
+func isRevokedCredentialError(err error) bool {
+	var retrieveErr *oauth2.RetrieveError
+	if errors.As(err, &retrieveErr) {
+		return strings.EqualFold(retrieveErr.ErrorCode, "invalid_grant")
+	}
+	var gErr *googleapi.Error
+	if errors.As(err, &gErr) && gErr.Code == http.StatusUnauthorized {
+		return true
+	}
+	return false
+}
+
 func (s *Syncer) handleSyncError(ctx context.Context, userID int, err error) (bool, error) {
 	if err == nil {
 		return false, nil
 	}
-	errStr := err.Error()
-	if strings.Contains(errStr, "invalid_grant") || strings.Contains(errStr, "Token has been expired or revoked") {
-		slog.Warn("user google oauth token has been revoked or expired, deleting account data", "user_id", userID)
-		if s.DB != nil {
-			s.DB.Exec(ctx, "DELETE FROM users WHERE id = $1", userID)
-		}
-		if s.Valkey != nil {
-			cacheKey := models.UserCacheKey(userID)
-			s.Valkey.Del(ctx, cacheKey)
-		}
-		return true, nil
+	if !isRevokedCredentialError(err) {
+		return false, err
 	}
-	return false, err
+
+	slog.Warn("user google oauth token has been revoked or expired, deleting account data", "user_id", userID, "error", err)
+	if s.DB != nil {
+		if _, delErr := s.DB.Exec(ctx, "DELETE FROM users WHERE id = $1", userID); delErr != nil {
+			slog.Error("failed to delete user with revoked credentials", "user_id", userID, "error", delErr)
+			return false, err
+		}
+	}
+	if s.Valkey != nil {
+		keys := []string{
+			models.UserCacheKey(userID),
+			models.SyncedEventsCacheKey(userID),
+			models.CalendarValidationCacheKey(userID),
+			models.LastSyncCacheKey(userID),
+		}
+		if delErr := s.Valkey.Del(ctx, keys...).Err(); delErr != nil {
+			slog.Error("failed to invalidate caches after credential revocation", "user_id", userID, "error", delErr)
+		}
+	}
+	return true, nil
 }
 
 func EscapeTelegramHTML(text string) string {

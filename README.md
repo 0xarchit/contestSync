@@ -225,8 +225,8 @@ sequenceDiagram
 | :--- | :--- | :--- | :--- |
 | `POSTGRES_DB` | Connection URL for Primary Write Postgres Database | None (Required) | `postgres://user:pass@host:port/db?sslmode=require` |
 | `POSTGRES_READ_DB` | Comma-separated Connection URLs for Read Replica Databases | None | `postgres://user:pass@rep1:port/db,postgres://user:pass@rep2:port/db` |
-| `CONNECTION_LIMIT` | Maximum connections allowed in Primary Write pool | `800` | `20` |
-| `CONNECTION_POOL_LIMIT`| Maximum connections allowed per Read Replica Pool | `10000` | `100` |
+| `CONNECTION_LIMIT` | Maximum connections allowed in Primary Write pool | `25` | `20` |
+| `CONNECTION_POOL_LIMIT`| Maximum connections allowed per Read Replica Pool | `100` | `100` |
 | `VALKEY_URI` | Connection URI string for Valkey instance | None | `rediss://default:password@host:port` |
 | `CLOUDAMQP_URL` / `AMQP_URL` | AMQP 0.9.1 connection URL for RabbitMQ/LavinMQ (fallback: in-memory) | None | `amqps://user:pass@lemming.rmq.cloudamqp.com/vhost` |
 | `GOOGLE_CLIENT_ID` | OAuth 2.0 Web Application Client ID from Google Cloud Console | None | `abc-123.apps.googleusercontent.com` |
@@ -275,6 +275,8 @@ $env:CGO_ENABLED=0; $env:GOOS="windows"; $env:GOARCH="amd64"; $env:GOAMD64="v3";
 ```
 
 ### Multi-Service Containerized Deployment
+
+The server applies the SQL migrations embedded from `migrations/` automatically at startup (tracked in `schema_migrations`), so no manual database bootstrap is required.
 
 To build Docker images manually:
 

@@ -1,6 +1,12 @@
-CREATE TYPE sync_status_type AS ENUM ('pending', 'syncing', 'success', 'failed');
+DO $$
+BEGIN
+    CREATE TYPE sync_status_type AS ENUM ('pending', 'syncing', 'success', 'failed');
+EXCEPTION
+    WHEN duplicate_object THEN NULL;
+END
+$$;
 
-CREATE TABLE users (
+CREATE TABLE IF NOT EXISTS users (
     id SERIAL PRIMARY KEY,
     google_id TEXT UNIQUE NOT NULL,
     email TEXT NOT NULL,
@@ -14,7 +20,7 @@ CREATE TABLE users (
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
-CREATE TABLE contests (
+CREATE TABLE IF NOT EXISTS contests (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     url TEXT NOT NULL,
@@ -25,7 +31,7 @@ CREATE TABLE contests (
     updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
-CREATE TABLE synced_events (
+CREATE TABLE IF NOT EXISTS synced_events (
     user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
     contest_id TEXT REFERENCES contests(id) ON DELETE CASCADE,
     google_event_id TEXT NOT NULL,
@@ -34,14 +40,14 @@ CREATE TABLE synced_events (
     CONSTRAINT uq_user_google_event UNIQUE (user_id, google_event_id)
 );
 
-CREATE TABLE oauth_states (
+CREATE TABLE IF NOT EXISTS oauth_states (
     state TEXT PRIMARY KEY,
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
-CREATE INDEX idx_oauth_states_created ON oauth_states(created_at);
-CREATE INDEX idx_contests_platform_start ON contests(platform, start_time);
-CREATE INDEX idx_contests_start_time ON contests(start_time);
-CREATE INDEX idx_synced_events_contest_id ON synced_events(contest_id);
-CREATE INDEX idx_synced_events_user_id ON synced_events(user_id);
-CREATE INDEX idx_users_google_id ON users(google_id);
+CREATE INDEX IF NOT EXISTS idx_oauth_states_created ON oauth_states(created_at);
+CREATE INDEX IF NOT EXISTS idx_contests_platform_start ON contests(platform, start_time);
+CREATE INDEX IF NOT EXISTS idx_contests_start_time ON contests(start_time);
+CREATE INDEX IF NOT EXISTS idx_synced_events_contest_id ON synced_events(contest_id);
+CREATE INDEX IF NOT EXISTS idx_synced_events_user_id ON synced_events(user_id);
+CREATE INDEX IF NOT EXISTS idx_users_google_id ON users(google_id);

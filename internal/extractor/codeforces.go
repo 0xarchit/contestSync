@@ -1,13 +1,14 @@
 package extractor
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"time"
 )
 
-func FetchCodeforcesContests() ([]Contest, error) {
-	body, err := fetchJSON("GET", "https://codeforces.com/api/contest.list", nil)
+func FetchCodeforcesContests(ctx context.Context) ([]Contest, error) {
+	body, err := fetchJSON(ctx, "GET", "https://codeforces.com/api/contest.list", nil)
 	if err != nil {
 		return nil, err
 	}

@@ -67,6 +67,47 @@ func TestQueueDrain(t *testing.T) {
 	}
 }
 
+func TestTrackTaskRefusesAfterDrain(t *testing.T) {
+	q, err := New(&config.Config{}, nil, nil)
+	if err != nil {
+		t.Fatalf("failed to create queue: %v", err)
+	}
+
+	if !q.trackTask() {
+		t.Fatal("expected trackTask to succeed before drain")
+	}
+	q.wg.Done()
+	q.Drain()
+
+	if q.trackTask() {
+		t.Error("expected trackTask to refuse new work after Drain")
+	}
+}
+
+func TestAcquireExtractionLock(t *testing.T) {
+	q, err := New(&config.Config{}, nil, nil)
+	if err != nil {
+		t.Fatalf("failed to create queue: %v", err)
+	}
+	ctx := context.Background()
+
+	release, ok := q.acquireExtractionLock(ctx, "leetcode")
+	if !ok {
+		t.Fatal("expected first extraction lock acquisition to succeed")
+	}
+	if _, ok := q.acquireExtractionLock(ctx, "leetcode"); ok {
+		t.Error("expected second acquisition to fail while the lock is held")
+	}
+
+	release()
+	releaseAgain, ok := q.acquireExtractionLock(ctx, "leetcode")
+	if !ok {
+		t.Error("expected acquisition to succeed after release")
+	} else {
+		releaseAgain()
+	}
+}
+
 func TestHandleExtractionZeroContests(t *testing.T) {
 	cfg := &config.Config{
 		AMQPURL: "",
@@ -82,7 +123,7 @@ func TestHandleExtractionZeroContests(t *testing.T) {
 		t.Errorf("expected queue health to be nil, got: %v", err)
 	}
 
-	extractor.Fetchers["mock_zero"] = func() ([]extractor.Contest, error) {
+	extractor.Fetchers["mock_zero"] = func(ctx context.Context) ([]extractor.Contest, error) {
 		return []extractor.Contest{}, nil
 	}
 	defer delete(extractor.Fetchers, "mock_zero")

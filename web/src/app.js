@@ -8,6 +8,38 @@ gsap.registerPlugin(ScrollTrigger);
 let lenis;
 let csrfToken = "";
 
+const STATIC_PLATFORMS = ["leetcode", "codeforces", "codechef", "atcoder", "hackerrank", "geeksforgeeks", "code360"];
+const PLATFORM_COLORS = {
+  leetcode: "var(--platform-leetcode)",
+  codeforces: "var(--platform-codeforces)",
+  codechef: "var(--platform-codechef)",
+  atcoder: "var(--platform-atcoder)",
+  hackerrank: "var(--platform-hackerrank)",
+  geeksforgeeks: "var(--platform-gfg)",
+  code360: "var(--platform-code360)",
+};
+
+function renderPlatformCheckboxes(container, platforms, selected) {
+  if (!container) return;
+  container.innerHTML = "";
+  platforms.forEach((p) => {
+    const label = document.createElement("label");
+    label.className = "platform-item";
+    label.innerHTML = `
+      <input type="checkbox" name="platform">
+      <div class="custom-checkbox"></div>
+      <div class="p-dot"></div>
+      <span class="p-label"></span>
+    `;
+    const input = label.querySelector("input");
+    input.value = p;
+    input.checked = selected.includes(p);
+    label.querySelector(".p-dot").style.background = PLATFORM_COLORS[p] || "var(--text-dim)";
+    label.querySelector(".p-label").textContent = p.charAt(0).toUpperCase() + p.slice(1);
+    container.appendChild(label);
+  });
+}
+
 function initApp() {
   console.log("ContestSync: Initializing App...");
 
@@ -261,37 +293,30 @@ async function initPreferences() {
   let existingPlatforms = [];
   let hasCalendarAccess = true;
 
-  // Render static fallback platform checkboxes immediately so the page doesn't feel blocked
-  if (container && container.innerHTML.includes("Loading platforms...")) {
-    let staticPlatforms = ["leetcode", "codeforces", "codechef", "atcoder", "hackerrank", "geeksforgeeks", "code360"];
-    let colorMap = {
-      leetcode: "var(--platform-leetcode)",
-      codeforces: "var(--platform-codeforces)",
-      codechef: "var(--platform-codechef)",
-      atcoder: "var(--platform-atcoder)",
-      hackerrank: "var(--platform-hackerrank)",
-      geeksforgeeks: "var(--platform-gfg)",
-      code360: "var(--platform-code360)",
-    };
-    container.innerHTML = "";
-    staticPlatforms.forEach((p) => {
-      let label = document.createElement("label");
-      label.className = "platform-item";
-      label.innerHTML = `
-        <input type="checkbox" name="platform" value="${p}" checked>
-        <div class="custom-checkbox"></div>
-        <div class="p-dot" style="background: ${colorMap[p] || "var(--text-dim)"}"></div>
-        <span class="p-label">${p.charAt(0).toUpperCase() + p.slice(1)}</span>
-      `;
-      container.appendChild(label);
-    });
-  }
+  const stopFeedSkeleton = (message) => {
+    const feedInput = document.getElementById("ical-feed-input");
+    if (feedInput && feedInput.classList.contains("skeleton-input")) {
+      feedInput.classList.remove("skeleton-input");
+      feedInput.removeAttribute("aria-busy");
+      if (message) feedInput.placeholder = message;
+    }
+  };
 
+  // Skeleton placeholders stay up until real data arrives, so the page never
+  // flashes a wrong "everything selected" state or a loading label.
   try {
     const [meRes, pRes] = await Promise.all([
       fetch("/me", { credentials: "same-origin" }),
       fetch("/platforms", { credentials: "same-origin" })
     ]);
+
+    let available = STATIC_PLATFORMS;
+    if (pRes && pRes.ok) {
+      const platformData = await pRes.json().catch(() => null);
+      if (platformData && Array.isArray(platformData.platforms) && platformData.platforms.length > 0) {
+        available = platformData.platforms;
+      }
+    }
 
     if (meRes.ok) {
       let me = await meRes.json();
@@ -323,6 +348,7 @@ async function initPreferences() {
           feedInput.value = fullFeedURL;
           feedInput.setAttribute("value", fullFeedURL);
         }
+        stopFeedSkeleton("");
 
         let copyBtn = document.getElementById("copy-ical-btn");
         if (copyBtn) {
@@ -374,14 +400,10 @@ async function initPreferences() {
             }
           };
         }
+      } else {
+        stopFeedSkeleton("No feed link available");
       }
 
-      if (existingPlatforms.length > 0 && container) {
-        let checkboxes = container.querySelectorAll('input[name="platform"]');
-        checkboxes.forEach((cb) => {
-          cb.checked = existingPlatforms.includes(cb.value);
-        });
-      }
       hasCalendarAccess = me.has_calendar_access !== false && !me.refresh_token_missing;
       let submitBtn = document.querySelector('#pref-form button[type="submit"]');
 
@@ -393,9 +415,17 @@ async function initPreferences() {
     } else if (meRes.status === 401) {
       window.location.href = "/auth/google";
       return;
+    } else {
+      stopFeedSkeleton("Feed link unavailable");
+      showToast("Could not load your preferences. Please reload the page.", "error");
     }
+
+    renderPlatformCheckboxes(container, available, existingPlatforms);
   } catch (e) {
     console.error("Pref: init fetch failed", e);
+    stopFeedSkeleton("Feed link unavailable");
+    renderPlatformCheckboxes(container, STATIC_PLATFORMS, existingPlatforms);
+    showToast("Could not load your preferences. Please check your connection.", "error");
   }
 
   let form = document.getElementById("pref-form");
@@ -407,7 +437,10 @@ async function initPreferences() {
       submitBtn.disabled = true;
       submitBtn.textContent = isSaveOnly ? "Saving..." : "Syncing...";
 
-      let captchaResponse = hcaptcha.getResponse();
+      let captchaResponse = "";
+      if (window.hcaptcha && typeof hcaptcha.getResponse === "function") {
+        captchaResponse = hcaptcha.getResponse();
+      }
       if (!captchaResponse) {
         showToast("Please complete the CAPTCHA challenge.", "error");
         submitBtn.disabled = false;
@@ -429,7 +462,7 @@ async function initPreferences() {
           use_dedicated: useDedicated,
           "h-captcha-response": captchaResponse,
         });
-        hcaptcha.reset();
+        if (window.hcaptcha) hcaptcha.reset();
         if (res) {
           if (res.changed && hasCalendarAccess) {
             try {
@@ -461,7 +494,7 @@ async function initPreferences() {
           }
         }
       } catch (err) {
-        hcaptcha.reset();
+        if (window.hcaptcha) hcaptcha.reset();
         showToast(err.message || "An error occurred.", "error");
       } finally {
         submitBtn.disabled = false;
@@ -511,7 +544,7 @@ async function securePost(url, body) {
   });
   if (!res.ok) {
     let e = await res.json().catch(() => ({ error: "request failed" }));
-    throw new Error(e.error);
+    throw new Error(e.error || `Request failed (${res.status})`);
   }
   return res.json();
 }
@@ -542,8 +575,8 @@ function showSuccess(message, subMessage) {
                         </svg>
                     </div>
                     <h1>You're all set.</h1>
-                    <p>${mainMsg}</p>
-                    <p style="margin-top:0.5rem; font-size:var(--t-label); color:var(--text-dim);">${subMsg}</p>
+                    <p class="success-main"></p>
+                    <p class="success-sub" style="margin-top:0.5rem; font-size:var(--t-label); color:var(--text-dim);"></p>
                     <div style="display:flex; gap:1rem; justify-content:center; flex-wrap:wrap; margin-top:1.5rem;">
                         <a href="https://calendar.google.com" target="_blank" rel="noopener noreferrer" class="btn btn-primary">
                             Open Google Calendar
@@ -554,6 +587,9 @@ function showSuccess(message, subMessage) {
                     </div>
                 </div>
             `;
+      // Insert messages as text, not HTML.
+      card.querySelector(".success-main").textContent = mainMsg;
+      card.querySelector(".success-sub").textContent = subMsg;
       gsap.fromTo(
         card,
         { opacity: 0, y: 20 },
@@ -585,8 +621,10 @@ function showToast(message, type = "success") {
 
   toast.innerHTML = `
     <span class="toast-icon">${icon}</span>
-    <span class="toast-message">${message}</span>
+    <span class="toast-message"></span>
   `;
+  // Server-provided messages are inserted as text, never as HTML.
+  toast.querySelector(".toast-message").textContent = message;
   container.appendChild(toast);
 
   gsap.fromTo(

@@ -28,6 +28,26 @@ func PlatformsCacheKey() string {
 	return "cache:platforms"
 }
 
+func CalendarValidationCacheKey(userID int) string {
+	return "user:cal_val:" + strconv.Itoa(userID)
+}
+
+func LastSyncCacheKey(userID int) string {
+	return "user:last_sync_at:" + strconv.Itoa(userID)
+}
+
+func SyncLockKey(userID int) string {
+	return "lock:sync:" + strconv.Itoa(userID)
+}
+
+func ExtractionLockKey(platform string) string {
+	return "lock:extract:" + platform
+}
+
+func ICalCacheKey(userID int) string {
+	return "cache:ical:v1:" + strconv.Itoa(userID)
+}
+
 type User struct {
 	ID           int       `json:"id"`
 	GoogleID     string    `json:"google_id"`

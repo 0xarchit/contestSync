@@ -5,10 +5,13 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/0xarchit/contestsync/internal/extractor"
 	"github.com/0xarchit/contestsync/internal/queue"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/redis/go-redis/v9"
 	"github.com/robfig/cron/v3"
 )
 
@@ -17,34 +20,81 @@ type Scheduler struct {
 	WriteDB *pgxpool.Pool
 	Cron    *cron.Cron
 	Queue   *queue.Queue
+	Valkey  *redis.Client
 	OnEvent func(event, details string)
 }
 
-func New(readDB *pgxpool.Pool, writeDB *pgxpool.Pool, q *queue.Queue) *Scheduler {
+var releaseCronLockScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return redis.call("DEL", KEYS[1])
+end
+return 0
+`)
+
+func New(readDB *pgxpool.Pool, writeDB *pgxpool.Pool, q *queue.Queue, valkey *redis.Client) *Scheduler {
 	return &Scheduler{
 		ReadDB:  readDB,
 		WriteDB: writeDB,
 		Cron:    cron.New(),
 		Queue:   q,
+		Valkey:  valkey,
 	}
 }
 
 func (s *Scheduler) Start() {
-	s.Cron.AddFunc("@every 30m", func() {
-		s.RunExtraction(context.Background())
-	})
-	s.Cron.AddFunc("@daily", func() {
-		s.SyncAllUsers(context.Background())
-	})
-	s.Cron.AddFunc("@daily", func() {
-		s.PruneOldData(context.Background())
-	})
-	s.Cron.AddFunc("@every 15m", func() {
-		s.CleanupOAuthStates(context.Background())
-	})
+	jobs := []struct {
+		name string
+		spec string
+		ttl  time.Duration
+		fn   func(context.Context)
+	}{
+		{"contest-extraction", "@every 30m", 10 * time.Minute, s.RunExtraction},
+		{"sync-all-users", "@daily", 30 * time.Minute, s.SyncAllUsers},
+		{"prune-old-data", "@daily", 30 * time.Minute, s.PruneOldData},
+		{"cleanup-oauth-states", "@every 15m", 5 * time.Minute, s.CleanupOAuthStates},
+	}
+	for _, job := range jobs {
+		job := job
+		if _, err := s.Cron.AddFunc(job.spec, func() {
+			s.runIfLeader(context.Background(), job.name, job.ttl, job.fn)
+		}); err != nil {
+			slog.Error("failed to register cron job", "job", job.name, "schedule", job.spec, "error", err)
+		}
+	}
 	s.Cron.Start()
 
-	go s.RunExtraction(context.Background())
+	go s.runIfLeader(context.Background(), "contest-extraction", 10*time.Minute, s.RunExtraction)
+}
+
+// runIfLeader executes fn only if this instance wins the distributed lock for
+// the job. Without it every server replica would enqueue a full duplicate task
+// set on each cron tick.
+func (s *Scheduler) runIfLeader(ctx context.Context, job string, ttl time.Duration, fn func(context.Context)) {
+	if s.Valkey == nil {
+		fn(ctx)
+		return
+	}
+
+	key := "lock:cron:" + job
+	owner := uuid.NewString()
+	ok, err := s.Valkey.SetNX(ctx, key, owner, ttl).Result()
+	if err != nil {
+		slog.Error("cron leader lock unavailable; skipping run to avoid duplicate work", "job", job, "error", err)
+		return
+	}
+	if !ok {
+		slog.Debug("cron job is already running on another instance", "job", job)
+		return
+	}
+	defer func() {
+		releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := releaseCronLockScript.Run(releaseCtx, s.Valkey, []string{key}, owner).Err(); err != nil {
+			slog.Error("failed to release cron leader lock", "job", job, "error", err)
+		}
+	}()
+
+	fn(ctx)
 }
 
 func (s *Scheduler) PruneOldData(ctx context.Context) {

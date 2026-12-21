@@ -1,12 +1,13 @@
 package extractor
 
 import (
+	"context"
 	"encoding/json"
 	"time"
 )
 
-func FetchGeeksforGeeksContests() ([]Contest, error) {
-	body, err := fetchJSON("GET", "https://practiceapi.geeksforgeeks.org/api/vr/events/?page_number=1&sub_type=all&type=contest", nil)
+func FetchGeeksforGeeksContests(ctx context.Context) ([]Contest, error) {
+	body, err := fetchJSON(ctx, "GET", "https://practiceapi.geeksforgeeks.org/api/vr/events/?page_number=1&sub_type=all&type=contest", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -30,11 +31,11 @@ func FetchGeeksforGeeksContests() ([]Contest, error) {
 		if c.Name == "" || c.Slug == "" || c.StartTime == "" || c.EndTime == "" {
 			continue
 		}
-		startTime, err := time.Parse("2006-01-02T15:04:05", c.StartTime)
+		startTime, err := time.ParseInLocation("2006-01-02T15:04:05", c.StartTime, IST)
 		if err != nil {
 			continue
 		}
-		endTime, err := time.Parse("2006-01-02T15:04:05", c.EndTime)
+		endTime, err := time.ParseInLocation("2006-01-02T15:04:05", c.EndTime, IST)
 		if err != nil {
 			continue
 		}

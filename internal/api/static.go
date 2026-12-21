@@ -20,6 +20,15 @@ func NewStaticServer(staticFS fs.FS) (http.Handler, error) {
 
 func (s *StaticServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/")
+
+	// HTML entry points must revalidate; static assets can be cached briefly.
+	// (Filenames are not content-hashed, so keep the window short.)
+	if path == "" || strings.HasSuffix(path, ".html") {
+		w.Header().Set("Cache-Control", "no-cache")
+	} else {
+		w.Header().Set("Cache-Control", "public, max-age=3600")
+	}
+
 	if path == "" {
 		s.handler.ServeHTTP(w, r)
 		return

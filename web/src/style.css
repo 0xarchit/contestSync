@@ -1721,3 +1721,87 @@ details[open] .faq-a {
     max-width: none;
   }
 }
+
+/* ---- Skeleton loading placeholders ---------------------------------- */
+
+.skeleton {
+  position: relative;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.045);
+  border-radius: 6px;
+  color: transparent !important;
+  pointer-events: none;
+  user-select: none;
+}
+
+.skeleton::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(
+    90deg,
+    transparent,
+    rgba(255, 255, 255, 0.07),
+    transparent
+  );
+  animation: skeleton-shimmer 1.4s ease-in-out infinite;
+}
+
+@keyframes skeleton-shimmer {
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.skeleton-item {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.55rem 0;
+}
+
+.skeleton-dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+
+.skeleton-line {
+  height: 12px;
+  flex: 1;
+  max-width: 160px;
+}
+
+/* Inputs cannot render ::after, so shimmer the background directly. */
+.skeleton-input {
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.03) 25%,
+    rgba(255, 255, 255, 0.09) 37%,
+    rgba(255, 255, 255, 0.03) 63%
+  ) !important;
+  background-size: 400% 100% !important;
+  animation: skeleton-input-bg 1.4s ease infinite;
+  color: transparent !important;
+  border-color: transparent !important;
+  pointer-events: none;
+}
+
+@keyframes skeleton-input-bg {
+  0% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0 50%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton::after,
+  .skeleton-input {
+    animation: none;
+  }
+}
+

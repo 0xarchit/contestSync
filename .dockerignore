@@ -1,0 +1,28 @@
+# VCS
+.git
+.github
+.gitignore
+
+# Secrets and local env
+.env
+*.pem
+*.crt
+
+# Local artifacts
+__local__
+.antigravitycli
+.opencode
+.freebuff
+hf
+
+# Binaries
+server
+worker
+*.exe
+
+# Frontend deps (static assets are committed)
+web/node_modules
+
+# Docker
+.docker
+docker-compose.override.yml

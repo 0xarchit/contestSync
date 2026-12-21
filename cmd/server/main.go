@@ -91,6 +91,10 @@ func main() {
 	}
 	defer pool.Close()
 
+	if err := db.Migrate(shutdownCtx, pool.WriteDB()); err != nil {
+		log.Fatalf("failed to apply database migrations: %v", err)
+	}
+
 	var valkeyClient *redis.Client
 	if cfg.ValkeyURI != "" {
 		opt, err := redis.ParseURL(cfg.ValkeyURI)
@@ -130,6 +134,7 @@ func main() {
 		AuthProvider:  authProvider,
 		EncryptionKey: cfg.EncryptionKey,
 		Valkey:        valkeyClient,
+		OTel:          otelMetrics,
 	}
 	if tgManager != nil {
 		syncer.OnTelegramEvent = tgManager.TriggerSystemEvent
@@ -152,12 +157,14 @@ func main() {
 		SessionStore:  sessionStore,
 		AuthProvider:  authProvider,
 		EncryptionKey: cfg.EncryptionKey,
+		SessionSecret: cfg.SessionSecret,
 		Queue:         q,
 		Valkey:        valkeyClient,
+		OTel:          otelMetrics,
 		Env:           cfg.Env,
 	}
 
-	sched := scheduler.New(pool.ReadDB(), pool.WriteDB(), q)
+	sched := scheduler.New(pool.ReadDB(), pool.WriteDB(), q, valkeyClient)
 	if tgManager != nil {
 		sched.OnEvent = tgManager.TriggerSystemEvent
 	}
@@ -226,8 +233,13 @@ func main() {
 	r.Handle("/*", serverFS)
 
 	srv := &http.Server{
-		Addr:    ":" + cfg.Port,
-		Handler: r,
+		Addr:              ":" + cfg.Port,
+		Handler:           r,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	go func() {
@@ -269,7 +281,9 @@ func main() {
 	}
 
 	slog.Info("draining consumer queue")
-	q.Drain()
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelDrain()
+	q.DrainContext(drainCtx)
 
 	slog.Info("server stopped")
 }

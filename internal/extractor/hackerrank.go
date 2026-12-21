@@ -1,14 +1,15 @@
 package extractor
 
 import (
+	"context"
 	"encoding/json"
 	"net/url"
 	"strings"
 	"time"
 )
 
-func FetchHackerrankContests() ([]Contest, error) {
-	body, err := fetchJSON("GET", "https://www.hackerrank.com/community/engage/events", nil)
+func FetchHackerrankContests(ctx context.Context) ([]Contest, error) {
+	body, err := fetchJSON(ctx, "GET", "https://www.hackerrank.com/community/engage/events", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -38,7 +39,11 @@ func FetchHackerrankContests() ([]Contest, error) {
 			continue
 		}
 		parsed, err := url.Parse(a.URL)
-		if err != nil || parsed.Scheme != "https" || !strings.HasSuffix(parsed.Host, "hackerrank.com") {
+		if err != nil || parsed.Scheme != "https" {
+			continue
+		}
+		host := strings.ToLower(parsed.Hostname())
+		if host != "hackerrank.com" && !strings.HasSuffix(host, ".hackerrank.com") {
 			continue
 		}
 		startTime, err := parseISO(a.StartTime)
@@ -66,6 +71,9 @@ func FetchHackerrankContests() ([]Contest, error) {
 
 func parseISO(s string) (time.Time, error) {
 	s = strings.Replace(s, "Z", "+00:00", 1)
-	t, err := time.Parse(time.RFC3339, s)
-	return t, err
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t, nil
+	}
+	// HackerRank timestamps are UTC when no offset is present.
+	return time.ParseInLocation("2006-01-02T15:04:05", s, time.UTC)
 }

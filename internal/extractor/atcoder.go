@@ -1,14 +1,18 @@
 package extractor
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
 )
 
-func FetchAtcoderContests() ([]Contest, error) {
-	body, err := fetchPage("https://atcoder.jp/contests/")
+// AtCoder's ?iso= timestamps are in Japan Standard Time and carry no offset.
+var JST = time.FixedZone("JST", 9*3600)
+
+func FetchAtcoderContests(ctx context.Context) ([]Contest, error) {
+	body, err := fetchPage(ctx, "https://atcoder.jp/contests/")
 	if err != nil {
 		return nil, err
 	}
@@ -63,7 +67,7 @@ func FetchAtcoderContests() ([]Contest, error) {
 			startTimeStr = startTimeStr[:ampIdx]
 		}
 
-		startTime, err := time.Parse("20060102T1504", startTimeStr)
+		startTime, err := time.ParseInLocation("20060102T1504", startTimeStr, JST)
 		if err != nil {
 			continue
 		}

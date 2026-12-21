@@ -2,6 +2,7 @@ package extractor
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -30,7 +31,7 @@ var Platforms = []string{
 	"code360",
 }
 
-type Fetcher func() ([]Contest, error)
+type Fetcher func(ctx context.Context) ([]Contest, error)
 
 var Fetchers = map[string]Fetcher{
 	"codechef":      FetchCodechefContests,
@@ -57,7 +58,16 @@ func GenerateContestID(platform string, startTime int64) string {
 	return fmt.Sprintf("%s_%d", platform, startTime)
 }
 
-func fetchJSON(method, url string, body []byte) ([]byte, error) {
+func sleepOrDone(ctx context.Context, d time.Duration) error {
+	select {
+	case <-time.After(d):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func fetchJSON(ctx context.Context, method, url string, body []byte) ([]byte, error) {
 	var respBody []byte
 	var lastErr error
 
@@ -67,7 +77,7 @@ func fetchJSON(method, url string, body []byte) ([]byte, error) {
 			reqBody = bytes.NewReader(body)
 		}
 
-		req, err := http.NewRequest(method, url, reqBody)
+		req, err := http.NewRequestWithContext(ctx, method, url, reqBody)
 		if err != nil {
 			return nil, err
 		}
@@ -79,8 +89,13 @@ func fetchJSON(method, url string, body []byte) ([]byte, error) {
 		resp, err := httpClient.Do(req)
 		if err != nil {
 			lastErr = err
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			if attempt < 3 {
-				time.Sleep(time.Duration(attempt) * 500 * time.Millisecond)
+				if sleepErr := sleepOrDone(ctx, time.Duration(attempt)*500*time.Millisecond); sleepErr != nil {
+					return nil, sleepErr
+				}
 				continue
 			}
 			return nil, err
@@ -91,7 +106,9 @@ func fetchJSON(method, url string, body []byte) ([]byte, error) {
 		if err != nil {
 			lastErr = err
 			if attempt < 3 {
-				time.Sleep(time.Duration(attempt) * 500 * time.Millisecond)
+				if sleepErr := sleepOrDone(ctx, time.Duration(attempt)*500*time.Millisecond); sleepErr != nil {
+					return nil, sleepErr
+				}
 				continue
 			}
 			return nil, err
@@ -100,7 +117,9 @@ func fetchJSON(method, url string, body []byte) ([]byte, error) {
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			lastErr = fmt.Errorf("HTTP request failed with status %d", resp.StatusCode)
 			if attempt < 3 {
-				time.Sleep(time.Duration(attempt) * 1 * time.Second)
+				if sleepErr := sleepOrDone(ctx, time.Duration(attempt)*1*time.Second); sleepErr != nil {
+					return nil, sleepErr
+				}
 				continue
 			}
 			return nil, lastErr
@@ -116,12 +135,12 @@ func fetchJSON(method, url string, body []byte) ([]byte, error) {
 	return nil, lastErr
 }
 
-func fetchPage(url string) ([]byte, error) {
+func fetchPage(ctx context.Context, url string) ([]byte, error) {
 	var respBody []byte
 	var lastErr error
 
 	for attempt := 1; attempt <= 3; attempt++ {
-		req, err := http.NewRequest("GET", url, nil)
+		req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -132,8 +151,13 @@ func fetchPage(url string) ([]byte, error) {
 		resp, err := httpClient.Do(req)
 		if err != nil {
 			lastErr = err
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			if attempt < 3 {
-				time.Sleep(time.Duration(attempt) * 500 * time.Millisecond)
+				if sleepErr := sleepOrDone(ctx, time.Duration(attempt)*500*time.Millisecond); sleepErr != nil {
+					return nil, sleepErr
+				}
 				continue
 			}
 			return nil, err
@@ -144,7 +168,9 @@ func fetchPage(url string) ([]byte, error) {
 		if err != nil {
 			lastErr = err
 			if attempt < 3 {
-				time.Sleep(time.Duration(attempt) * 500 * time.Millisecond)
+				if sleepErr := sleepOrDone(ctx, time.Duration(attempt)*500*time.Millisecond); sleepErr != nil {
+					return nil, sleepErr
+				}
 				continue
 			}
 			return nil, err
@@ -153,7 +179,9 @@ func fetchPage(url string) ([]byte, error) {
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			lastErr = fmt.Errorf("HTTP request failed with status %d", resp.StatusCode)
 			if attempt < 3 {
-				time.Sleep(time.Duration(attempt) * 1 * time.Second)
+				if sleepErr := sleepOrDone(ctx, time.Duration(attempt)*1*time.Second); sleepErr != nil {
+					return nil, sleepErr
+				}
 				continue
 			}
 			return nil, lastErr

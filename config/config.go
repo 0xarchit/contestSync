@@ -32,13 +32,13 @@ type Config struct {
 
 func Load() *Config {
 	connLimit, _ := strconv.Atoi(os.Getenv("CONNECTION_LIMIT"))
-	if connLimit == 0 {
-		connLimit = 800
+	if connLimit <= 0 {
+		connLimit = 25
 	}
 
 	connPoolLimit, _ := strconv.Atoi(os.Getenv("CONNECTION_POOL_LIMIT"))
-	if connPoolLimit == 0 {
-		connPoolLimit = 10000
+	if connPoolLimit <= 0 {
+		connPoolLimit = 100
 	}
 
 	sessionSecret, err := hex.DecodeString(os.Getenv("SESSION_SECRET"))

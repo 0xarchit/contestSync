@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"regexp"
 	"testing"
+
+	"golang.org/x/oauth2"
 )
 
 func TestGenerateDeterministicEventID(t *testing.T) {
@@ -48,13 +50,27 @@ func TestHandleSyncError(t *testing.T) {
 		t.Errorf("expected err to be nil for nil error, got %v", err)
 	}
 
-	invalidGrantErr := fmt.Errorf("oauth2: cannot fetch token: 400 Bad Request\nResponse: {\"error\":\"invalid_grant\",\"error_description\":\"Token has been expired or revoked.\"}")
+	invalidGrantErr := &oauth2.RetrieveError{
+		ErrorCode:        "invalid_grant",
+		ErrorDescription: "Token has been expired or revoked.",
+	}
 	deleted, err = s.handleSyncError(context.Background(), 1, invalidGrantErr)
 	if !deleted {
-		t.Error("expected deleted to be true for invalid_grant error")
+		t.Error("expected deleted to be true for an invalid_grant RetrieveError")
 	}
 	if err != nil {
 		t.Errorf("expected err to be nil for invalid_grant error, got %v", err)
+	}
+
+	// A generic error that merely mentions invalid_grant in its text must not
+	// destroy the account row.
+	substringErr := fmt.Errorf("proxy said: invalid_grant while parsing upstream response")
+	deleted, err = s.handleSyncError(context.Background(), 1, substringErr)
+	if deleted {
+		t.Error("expected deleted to be false for a plain error containing invalid_grant text")
+	}
+	if err == nil {
+		t.Error("expected the original error to be returned")
 	}
 
 	otherErr := fmt.Errorf("connection timeout")

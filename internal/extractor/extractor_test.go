@@ -2,10 +2,12 @@ package extractor
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 type mockTransport struct {
@@ -53,7 +55,7 @@ func TestFetchCodeforces(t *testing.T) {
 	})
 	defer restore()
 
-	contests, err := FetchCodeforcesContests()
+	contests, err := FetchCodeforcesContests(context.Background())
 	if err != nil {
 		t.Fatalf("failed to fetch: %v", err)
 	}
@@ -89,7 +91,7 @@ func TestFetchCodechef(t *testing.T) {
 	})
 	defer restore()
 
-	contests, err := FetchCodechefContests()
+	contests, err := FetchCodechefContests(context.Background())
 	if err != nil {
 		t.Fatalf("failed to fetch: %v", err)
 	}
@@ -125,7 +127,7 @@ func TestFetchLeetcode(t *testing.T) {
 	})
 	defer restore()
 
-	contests, err := FetchLeetcodeContests()
+	contests, err := FetchLeetcodeContests(context.Background())
 	if err != nil {
 		t.Fatalf("failed to fetch: %v", err)
 	}
@@ -161,7 +163,7 @@ func TestFetchAtcoder(t *testing.T) {
 	})
 	defer restore()
 
-	contests, err := FetchAtcoderContests()
+	contests, err := FetchAtcoderContests(context.Background())
 	if err != nil {
 		t.Fatalf("failed to fetch: %v", err)
 	}
@@ -172,6 +174,12 @@ func TestFetchAtcoder(t *testing.T) {
 
 	if contests[0].Name != "AtCoder Beginner Contest 999" {
 		t.Errorf("expected contest name, got %q", contests[0].Name)
+	}
+
+	// AtCoder ?iso= timestamps are JST (UTC+9), so 21:00 JST is 12:00 UTC.
+	want := time.Date(2026, 5, 25, 12, 0, 0, 0, time.UTC).Unix()
+	if contests[0].StartTime != want {
+		t.Errorf("expected start time %d (JST converted to UTC), got %d", want, contests[0].StartTime)
 	}
 }
 
@@ -209,7 +217,7 @@ func TestFetchHackerrank(t *testing.T) {
 	})
 	defer restore()
 
-	contests, err := FetchHackerrankContests()
+	contests, err := FetchHackerrankContests(context.Background())
 	if err != nil {
 		t.Fatalf("failed to fetch: %v", err)
 	}
@@ -245,7 +253,7 @@ func TestFetchGeeksforgeeks(t *testing.T) {
 	})
 	defer restore()
 
-	contests, err := FetchGeeksforGeeksContests()
+	contests, err := FetchGeeksforGeeksContests(context.Background())
 	if err != nil {
 		t.Fatalf("failed to fetch: %v", err)
 	}
@@ -282,7 +290,7 @@ func TestFetchCode360(t *testing.T) {
 	})
 	defer restore()
 
-	contests, err := FetchCode360Contests()
+	contests, err := FetchCode360Contests(context.Background())
 	if err != nil {
 		t.Fatalf("failed to fetch: %v", err)
 	}
@@ -306,7 +314,7 @@ func TestFetchErrorStatus(t *testing.T) {
 	})
 	defer restore()
 
-	_, err := FetchCodeforcesContests()
+	_, err := FetchCodeforcesContests(context.Background())
 	if err == nil {
 		t.Error("expected error for 500 status code, got nil")
 	}

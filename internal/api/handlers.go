@@ -3,7 +3,7 @@ package api
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -21,12 +21,15 @@ import (
 
 	"github.com/0xarchit/contestsync/internal/auth"
 	"github.com/0xarchit/contestsync/internal/extractor"
+	"github.com/0xarchit/contestsync/internal/observability"
 	"github.com/0xarchit/contestsync/internal/queue"
 	"github.com/0xarchit/contestsync/models"
 	"github.com/gorilla/sessions"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 	"golang.org/x/oauth2"
 	"google.golang.org/api/calendar/v3"
 	"google.golang.org/api/googleapi"
@@ -39,8 +42,10 @@ type Handlers struct {
 	SessionStore  sessions.Store
 	AuthProvider  *auth.Provider
 	EncryptionKey []byte
+	SessionSecret []byte
 	Queue         *queue.Queue
 	Valkey        *redis.Client
+	OTel          *observability.OTelMetrics
 	Env           string
 	CleanupWG     sync.WaitGroup
 }
@@ -49,7 +54,7 @@ func (h *Handlers) ManualSync(w http.ResponseWriter, r *http.Request) {
 	userID := r.Context().Value(ContextKeyUserID).(int)
 
 	var lastSyncAt *time.Time
-	cacheKey := fmt.Sprintf("user:last_sync_at:%d", userID)
+	cacheKey := models.LastSyncCacheKey(userID)
 	cacheFound := false
 
 	if h.Valkey != nil {
@@ -91,10 +96,7 @@ func (h *Handlers) ManualSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	readPool := h.ReadDB
-	if readPool == nil {
-		readPool = h.DB
-	}
+	readPool := h.DB
 
 	var encryptedRefreshToken string
 	if err := readPool.QueryRow(r.Context(), "SELECT refresh_token FROM users WHERE id = $1", userID).Scan(&encryptedRefreshToken); err != nil || encryptedRefreshToken == "" {
@@ -108,7 +110,7 @@ func (h *Handlers) ManualSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	calValCacheKey := CalendarValidationCacheKey(userID)
+	calValCacheKey := models.CalendarValidationCacheKey(userID)
 	if h.Valkey != nil {
 		if cachedVal, err := h.Valkey.Get(r.Context(), calValCacheKey).Result(); err == nil && cachedVal != "" {
 			var valRes struct {
@@ -126,6 +128,11 @@ func (h *Handlers) ManualSync(w http.ResponseWriter, r *http.Request) {
 	tokenSource := h.AuthProvider.Config.TokenSource(valCtx, &oauth2.Token{RefreshToken: refreshToken})
 	tok, tokErr := tokenSource.Token()
 	if tokErr != nil {
+		if valCtx.Err() != nil {
+			slog.Warn("timed out validating google token during manual sync", "user_id", userID, "error", tokErr)
+			http.Error(w, `{"error":"calendar validation timed out, please try again"}`, http.StatusServiceUnavailable)
+			return
+		}
 		http.Error(w, `{"error":"google calendar permission revoked"}`, http.StatusForbidden)
 		return
 	}
@@ -170,6 +177,13 @@ func (h *Handlers) ManualSync(w http.ResponseWriter, r *http.Request) {
 		slog.Error("manual sync queuing failed", "user_id", userID, "error", err)
 		http.Error(w, `{"error":"sync failed to queue"}`, http.StatusInternalServerError)
 		return
+	}
+	// Record the request time immediately so rapid double clicks are throttled
+	// even before the worker finishes the sync.
+	if h.Valkey != nil {
+		if err := h.Valkey.Set(r.Context(), cacheKey, time.Now().Format(time.RFC3339), 1*time.Hour).Err(); err != nil {
+			slog.Error("failed to cache manual sync request time", "user_id", userID, "error", err)
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
@@ -232,7 +246,18 @@ func (h *Handlers) GoogleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if cookie.Value != state {
+	// The state cookie is single-use; clear it regardless of the outcome below.
+	http.SetCookie(w, &http.Cookie{
+		Name:     "oauth_state",
+		Value:    "",
+		Path:     "/auth/google/callback",
+		HttpOnly: true,
+		Secure:   h.Env != "development" && h.Env != "dev" && h.Env != "local",
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   -1,
+	})
+
+	if state == "" || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(state)) != 1 {
 		http.Error(w, `{"error":"invalid state"}`, http.StatusBadRequest)
 		return
 	}
@@ -246,6 +271,10 @@ func (h *Handlers) GoogleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	code := r.URL.Query().Get("code")
+	if code == "" {
+		http.Error(w, `{"error":"missing authorization code"}`, http.StatusBadRequest)
+		return
+	}
 	token, err := h.AuthProvider.Config.Exchange(r.Context(), code)
 	if err != nil {
 		slog.Error("failed to exchange oauth token", "error", err)
@@ -262,12 +291,23 @@ func (h *Handlers) GoogleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode != http.StatusOK {
+		slog.Error("userinfo endpoint returned non-200", "status", resp.StatusCode)
+		http.Error(w, `{"error":"failed to fetch user info"}`, http.StatusInternalServerError)
+		return
+	}
+
 	var userInfo struct {
 		ID    string `json:"id"`
 		Email string `json:"email"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&userInfo); err != nil {
 		slog.Error("failed to decode user info", "error", err)
+		http.Error(w, `{"error":"internal server error"}`, http.StatusInternalServerError)
+		return
+	}
+	if userInfo.ID == "" {
+		slog.Error("google userinfo returned empty id")
 		http.Error(w, `{"error":"internal server error"}`, http.StatusInternalServerError)
 		return
 	}
@@ -299,11 +339,7 @@ func (h *Handlers) GoogleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if h.Valkey != nil {
-		cacheKey := models.UserCacheKey(userID)
-		valKey := CalendarValidationCacheKey(userID)
-		if err := h.Valkey.Del(r.Context(), cacheKey, valKey).Err(); err != nil {
-			slog.Error("failed to invalidate user cache after oauth upsert", "user_id", userID, "error", err)
-		}
+		h.invalidateUserCaches(r.Context(), userID)
 	}
 
 	session, err := h.SessionStore.Get(r, "session")
@@ -311,9 +347,16 @@ func (h *Handlers) GoogleCallback(w http.ResponseWriter, r *http.Request) {
 		slog.Warn("corrupted session, creating new", "error", err)
 		session, _ = h.SessionStore.New(r, "session")
 	}
+	if session == nil {
+		slog.Error("session store returned nil session during login")
+		http.Error(w, `{"error":"internal server error"}`, http.StatusInternalServerError)
+		return
+	}
 
 	session.Options.MaxAge = -1
-	session.Save(r, w)
+	if err := session.Save(r, w); err != nil {
+		slog.Error("failed to clear old session during login", "error", err)
+	}
 
 	session, _ = h.SessionStore.New(r, "session")
 	session.ID = ""
@@ -322,6 +365,8 @@ func (h *Handlers) GoogleCallback(w http.ResponseWriter, r *http.Request) {
 	csrfToken, err := generateRandomString(32)
 	if err != nil {
 		slog.Error("failed to generate csrf token", "error", err)
+		http.Error(w, `{"error":"internal server error"}`, http.StatusInternalServerError)
+		return
 	}
 	session.Values["csrf_token"] = csrfToken
 
@@ -342,8 +387,23 @@ func (h *Handlers) GoogleCallback(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/preferences", http.StatusSeeOther)
 }
 
-func CalendarValidationCacheKey(userID int) string {
-	return fmt.Sprintf("user:cal_val:%d", userID)
+// invalidateUserCaches clears every user-scoped cache entry. Centralizing the
+// key list prevents partial invalidation bugs (e.g. a deleted account staying
+// "already synced" for 24 hours).
+func (h *Handlers) invalidateUserCaches(ctx context.Context, userID int) {
+	if h.Valkey == nil {
+		return
+	}
+	keys := []string{
+		models.UserCacheKey(userID),
+		models.CalendarValidationCacheKey(userID),
+		models.SyncedEventsCacheKey(userID),
+		models.LastSyncCacheKey(userID),
+		models.ICalCacheKey(userID),
+	}
+	if err := h.Valkey.Del(ctx, keys...).Err(); err != nil {
+		slog.Error("failed to invalidate user caches", "user_id", userID, "error", err)
+	}
 }
 
 func (h *Handlers) ValidateCalendarAccess(w http.ResponseWriter, r *http.Request) {
@@ -354,7 +414,7 @@ func (h *Handlers) ValidateCalendarAccess(w http.ResponseWriter, r *http.Request
 	}
 	userID := val.(int)
 
-	cacheKey := CalendarValidationCacheKey(userID)
+	cacheKey := models.CalendarValidationCacheKey(userID)
 	if h.Valkey != nil {
 		cachedVal, err := h.Valkey.Get(r.Context(), cacheKey).Result()
 		if err == nil && cachedVal != "" {
@@ -365,20 +425,30 @@ func (h *Handlers) ValidateCalendarAccess(w http.ResponseWriter, r *http.Request
 		}
 	}
 
-	readPool := h.ReadDB
-	if readPool == nil {
-		readPool = h.DB
+	// respond records the validation outcome metric and writes the cached JSON.
+	respond := func(res map[string]any, ttl time.Duration) {
+		if h.OTel != nil && h.OTel.CalendarValidateCounter != nil {
+			valid, _ := res["valid"].(bool)
+			code, _ := res["code"].(string)
+			h.OTel.CalendarValidateCounter.Add(r.Context(), 1, metric.WithAttributes(
+				attribute.Bool("valid", valid),
+				attribute.String("code", code),
+			))
+		}
+		writeJSONAndCache(w, r, h.Valkey, cacheKey, res, ttl)
 	}
 
+	// Token reads are consistency-critical (the row may have just been written
+	// by the OAuth callback), so they bypass read replicas.
 	var encryptedRefreshToken string
-	err := readPool.QueryRow(r.Context(), "SELECT refresh_token FROM users WHERE id = $1", userID).Scan(&encryptedRefreshToken)
+	err := h.DB.QueryRow(r.Context(), "SELECT refresh_token FROM users WHERE id = $1", userID).Scan(&encryptedRefreshToken)
 	if err != nil || encryptedRefreshToken == "" {
 		res := map[string]any{
 			"valid":      false,
 			"code":       "credential_failure",
 			"error_type": "missing_refresh_token",
 		}
-		writeJSONAndCache(w, r, h.Valkey, cacheKey, res, 5*time.Minute)
+		respond(res, 5*time.Minute)
 		return
 	}
 
@@ -389,7 +459,7 @@ func (h *Handlers) ValidateCalendarAccess(w http.ResponseWriter, r *http.Request
 			"code":       "credential_failure",
 			"error_type": "invalid_refresh_token",
 		}
-		writeJSONAndCache(w, r, h.Valkey, cacheKey, res, 5*time.Minute)
+		respond(res, 5*time.Minute)
 		return
 	}
 
@@ -405,14 +475,14 @@ func (h *Handlers) ValidateCalendarAccess(w http.ResponseWriter, r *http.Request
 			"code":       "credential_failure",
 			"error_type": "invalid_grant",
 		}
-		writeJSONAndCache(w, r, h.Valkey, cacheKey, res, 15*time.Minute)
+		respond(res, 15*time.Minute)
 		return
 	}
 
 	req, err := http.NewRequestWithContext(valCtx, http.MethodGet, "https://oauth2.googleapis.com/tokeninfo?access_token="+tok.AccessToken, nil)
 	if err != nil {
 		res := map[string]any{"valid": false, "code": "operational_failure", "error_type": "request_creation_failed"}
-		writeJSONAndCache(w, r, h.Valkey, cacheKey, res, 1*time.Minute)
+		respond(res, 1*time.Minute)
 		return
 	}
 
@@ -420,14 +490,14 @@ func (h *Handlers) ValidateCalendarAccess(w http.ResponseWriter, r *http.Request
 	if err != nil {
 		slog.Warn("tokeninfo request failed", "user_id", userID, "error", err)
 		res := map[string]any{"valid": false, "code": "operational_failure", "error_type": "tokeninfo_network_error"}
-		writeJSONAndCache(w, r, h.Valkey, cacheKey, res, 1*time.Minute)
+		respond(res, 1*time.Minute)
 		return
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		res := map[string]any{"valid": false, "code": "credential_failure", "error_type": "token_invalid"}
-		writeJSONAndCache(w, r, h.Valkey, cacheKey, res, 15*time.Minute)
+		respond(res, 15*time.Minute)
 		return
 	}
 
@@ -437,7 +507,7 @@ func (h *Handlers) ValidateCalendarAccess(w http.ResponseWriter, r *http.Request
 	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil || !strings.Contains(info.Scope, "https://www.googleapis.com/auth/calendar") {
 		slog.Warn("calendar scope missing in tokeninfo", "user_id", userID, "scope", info.Scope)
 		res := map[string]any{"valid": false, "code": "credential_failure", "error_type": "missing_calendar_scope"}
-		writeJSONAndCache(w, r, h.Valkey, cacheKey, res, 15*time.Minute)
+		respond(res, 15*time.Minute)
 		return
 	}
 
@@ -445,7 +515,7 @@ func (h *Handlers) ValidateCalendarAccess(w http.ResponseWriter, r *http.Request
 		"valid": true,
 		"code":  "success",
 	}
-	writeJSONAndCache(w, r, h.Valkey, cacheKey, res, 15*time.Minute)
+	respond(res, 15*time.Minute)
 }
 
 func writeJSONAndCache(w http.ResponseWriter, r *http.Request, rdb *redis.Client, cacheKey string, payload map[string]any, ttl time.Duration) {
@@ -515,8 +585,7 @@ func (h *Handlers) Me(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	hSum := sha256.Sum256(fmt.Appendf(nil, "%dical_feed_secret", cachedUser.ID))
-	feedToken := hex.EncodeToString(hSum[:])
+	feedToken := FeedToken(cachedUser.ID, h.SessionSecret)
 
 	var userResp struct {
 		Email               string   `json:"email"`
@@ -695,7 +764,6 @@ func (h *Handlers) DeleteAccount(w http.ResponseWriter, r *http.Request) {
 										}
 									}
 								}(eid)
-								time.Sleep(100 * time.Millisecond)
 							}
 							wg.Wait()
 						} else {
@@ -703,18 +771,28 @@ func (h *Handlers) DeleteAccount(w http.ResponseWriter, r *http.Request) {
 						}
 					}
 				}
-				resp, postErr := http.PostForm("https://oauth2.googleapis.com/revoke", url.Values{"token": {refreshToken}})
-				if postErr != nil {
-					slog.Error("failed to revoke oauth token in background", "user_id", userID, "error", postErr)
+				revokeCtx, revokeCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				form := url.Values{"token": {refreshToken}}
+				revokeReq, reqErr := http.NewRequestWithContext(revokeCtx, http.MethodPost, "https://oauth2.googleapis.com/revoke", strings.NewReader(form.Encode()))
+				if reqErr != nil {
+					slog.Error("failed to build oauth revoke request in background", "user_id", userID, "error", reqErr)
 				} else {
-					defer resp.Body.Close()
-					_, _ = io.Copy(io.Discard, resp.Body)
-					if resp.StatusCode != http.StatusOK {
-						slog.Warn("oauth revoke returned non-200 status in background", "user_id", userID, "status", resp.StatusCode)
+					revokeReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+					revokeClient := &http.Client{Timeout: 10 * time.Second}
+					resp, postErr := revokeClient.Do(revokeReq)
+					if postErr != nil {
+						slog.Error("failed to revoke oauth token in background", "user_id", userID, "error", postErr)
 					} else {
-						slog.Info("successfully revoked oauth token in background", "user_id", userID)
+						_, _ = io.Copy(io.Discard, resp.Body)
+						resp.Body.Close()
+						if resp.StatusCode != http.StatusOK {
+							slog.Warn("oauth revoke returned non-200 status in background", "user_id", userID, "status", resp.StatusCode)
+						} else {
+							slog.Info("successfully revoked oauth token in background", "user_id", userID)
+						}
 					}
 				}
+				revokeCancel()
 			}()
 		}
 	} else if err == nil && encryptedRefreshToken == "" {
@@ -728,12 +806,7 @@ func (h *Handlers) DeleteAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if h.Valkey != nil {
-		cacheKey := models.UserCacheKey(userID)
-		if err := h.Valkey.Del(r.Context(), cacheKey).Err(); err != nil {
-			slog.Error("failed to invalidate user cache on account deletion", "user_id", userID, "error", err)
-		}
-	}
+	h.invalidateUserCaches(r.Context(), userID)
 
 	session, _ := h.SessionStore.Get(r, "session")
 	session.Options.MaxAge = -1
@@ -819,6 +892,19 @@ func (h *Handlers) SavePreferences(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Deduplicate while preserving order: duplicates are accepted by the DB
+	// column and skew every downstream length comparison.
+	seen := make(map[string]struct{}, len(req.Platforms))
+	deduped := req.Platforms[:0]
+	for _, p := range req.Platforms {
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		deduped = append(deduped, p)
+	}
+	req.Platforms = deduped
+
 	var currentPlatforms []string
 	var currentUseDedicated bool
 	cacheKey := models.UserCacheKey(userID)
@@ -837,14 +923,12 @@ func (h *Handlers) SavePreferences(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !cacheFound {
-		readPool := h.ReadDB
-		if readPool == nil {
-			readPool = h.DB
-		}
+		// Read-modify-write on preferences must observe the primary, not a
+		// possibly lagging replica.
 		var cachedUser models.CachedUser
 		var calendarID sql.NullString
 		var encryptedRefreshToken string
-		err := readPool.QueryRow(r.Context(), "SELECT id, google_id, email, calendar_id, use_dedicated, platforms, refresh_token FROM users WHERE id = $1", userID).Scan(
+		err := h.DB.QueryRow(r.Context(), "SELECT id, google_id, email, calendar_id, use_dedicated, platforms, refresh_token FROM users WHERE id = $1", userID).Scan(
 			&cachedUser.ID, &cachedUser.GoogleID, &cachedUser.Email, &calendarID, &cachedUser.UseDedicated, &cachedUser.Platforms, &encryptedRefreshToken,
 		)
 		if err != nil {
@@ -903,7 +987,7 @@ func (h *Handlers) SavePreferences(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if h.Valkey != nil {
-			if err := h.Valkey.Del(r.Context(), cacheKey).Err(); err != nil {
+			if err := h.Valkey.Del(r.Context(), cacheKey, models.ICalCacheKey(userID)).Err(); err != nil {
 				slog.Error("failed to invalidate user cache on preference update", "user_id", userID, "error", err)
 			}
 		}
@@ -926,9 +1010,55 @@ func escapeICalText(text string) string {
 	return text
 }
 
+// sanitizeICalValue strips CR/LF so externally sourced values can never inject
+// extra iCalendar properties or lines.
+func sanitizeICalValue(v string) string {
+	v = strings.ReplaceAll(v, "\r", "")
+	v = strings.ReplaceAll(v, "\n", "")
+	return v
+}
+
+// foldICalLine writes a content line folded at 75 octets as required by
+// RFC 5545. Long lines (descriptions, URLs) are otherwise rejected by strict
+// calendar clients.
+func foldICalLine(buf *strings.Builder, line string) {
+	const limit = 75
+	for len(line) > limit {
+		buf.WriteString(line[:limit])
+		buf.WriteString("\r\n ")
+		line = line[limit:]
+	}
+	buf.WriteString(line)
+	buf.WriteString("\r\n")
+}
+
 func (h *Handlers) ServeICalFeed(w http.ResponseWriter, r *http.Request) {
 	token := r.URL.Query().Get("token")
-	userIDStr := r.URL.Query().Get("user_id")
+	if token == "" {
+		http.Error(w, "missing feed token", http.StatusBadRequest)
+		return
+	}
+	if len(h.SessionSecret) == 0 {
+		slog.Error("ical feed requested but no feed secret is configured")
+		http.Error(w, "feed unavailable", http.StatusInternalServerError)
+		return
+	}
+
+	userID, ok := ParseFeedToken(token, h.SessionSecret)
+	if !ok {
+		http.Error(w, "feed not found", http.StatusNotFound)
+		return
+	}
+
+	// Calendar clients poll this endpoint frequently; serve a short-lived
+	// cached rendering instead of querying Postgres on every poll.
+	cacheKey := models.ICalCacheKey(userID)
+	if h.Valkey != nil {
+		if cached, err := h.Valkey.Get(r.Context(), cacheKey).Result(); err == nil && cached != "" {
+			writeICalResponse(w, cached)
+			return
+		}
+	}
 
 	readPool := h.ReadDB
 	if readPool == nil {
@@ -936,52 +1066,14 @@ func (h *Handlers) ServeICalFeed(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var platforms []string
-	var err error
-
-	if token != "" {
-		rows, qErr := readPool.Query(r.Context(), "SELECT id, platforms FROM users")
-		if qErr != nil {
-			slog.Error("failed to query users for ical feed token verification", "error", qErr)
-			http.Error(w, "database error", http.StatusInternalServerError)
-			return
-		}
-		defer rows.Close()
-
-		found := false
-		for rows.Next() {
-			var uID int
-			var pList []string
-			if err := rows.Scan(&uID, &pList); err == nil {
-				hSum := sha256.Sum256(fmt.Appendf(nil, "%dical_feed_secret", uID))
-				computedToken := hex.EncodeToString(hSum[:])
-				if computedToken == token || fmt.Sprintf("%d", uID) == token {
-					platforms = pList
-					found = true
-					break
-				}
-			}
-		}
-		if !found {
+	err := readPool.QueryRow(r.Context(), "SELECT platforms FROM users WHERE id = $1", userID).Scan(&platforms)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
 			http.Error(w, "feed not found", http.StatusNotFound)
 			return
 		}
-	} else if userIDStr != "" {
-		var userID int
-		if _, parseErr := fmt.Sscanf(userIDStr, "%d", &userID); parseErr != nil || userID <= 0 {
-			http.Error(w, "invalid request parameter", http.StatusBadRequest)
-			return
-		}
-		err = readPool.QueryRow(r.Context(), "SELECT platforms FROM users WHERE id = $1", userID).Scan(&platforms)
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				http.Error(w, "feed not found", http.StatusNotFound)
-				return
-			}
-			http.Error(w, "database error", http.StatusInternalServerError)
-			return
-		}
-	} else {
-		http.Error(w, "missing feed token", http.StatusBadRequest)
+		slog.Error("failed to load user for ical feed", "user_id", userID, "error", err)
+		http.Error(w, "database error", http.StatusInternalServerError)
 		return
 	}
 
@@ -997,6 +1089,11 @@ func (h *Handlers) ServeICalFeed(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 
 	nowStamp := time.Now().UTC().Format("20060102T150405Z")
+
+	hostDomain := sanitizeICalValue(r.Host)
+	if hostDomain == "" {
+		hostDomain = "contestsync.0xarchit.is-a.dev"
+	}
 
 	var buf strings.Builder
 	buf.WriteString("BEGIN:VCALENDAR\r\n")
@@ -1016,25 +1113,21 @@ func (h *Handlers) ServeICalFeed(w http.ResponseWriter, r *http.Request) {
 		escapedDesc := escapeICalText(fmt.Sprintf("Platform: %s\nURL: %s\n\nSynced by ContestSync", c.Platform, c.URL))
 		escapedLoc := escapeICalText(c.URL)
 
-		hostDomain := r.Host
-		if hostDomain == "" {
-			hostDomain = "contestsync.0xarchit.is-a.dev"
-		}
-		fmt.Fprintf(&buf, "BEGIN:VEVENT\r\n")
-		fmt.Fprintf(&buf, "UID:%s@%s\r\n", c.ID, hostDomain)
-		fmt.Fprintf(&buf, "DTSTAMP:%s\r\n", nowStamp)
-		fmt.Fprintf(&buf, "SUMMARY:%s\r\n", escapedSummary)
-		fmt.Fprintf(&buf, "DESCRIPTION:%s\r\n", escapedDesc)
-		fmt.Fprintf(&buf, "URL:%s\r\n", c.URL)
-		fmt.Fprintf(&buf, "LOCATION:%s\r\n", escapedLoc)
-		fmt.Fprintf(&buf, "DTSTART:%s\r\n", c.StartTime.UTC().Format("20060102T150405Z"))
-		fmt.Fprintf(&buf, "DTEND:%s\r\n", c.EndTime.UTC().Format("20060102T150405Z"))
-		fmt.Fprintf(&buf, "BEGIN:VALARM\r\n")
-		fmt.Fprintf(&buf, "TRIGGER:-PT30M\r\n")
-		fmt.Fprintf(&buf, "ACTION:DISPLAY\r\n")
-		fmt.Fprintf(&buf, "DESCRIPTION:Reminder\r\n")
-		fmt.Fprintf(&buf, "END:VALARM\r\n")
-		fmt.Fprintf(&buf, "END:VEVENT\r\n")
+		foldICalLine(&buf, "BEGIN:VEVENT")
+		foldICalLine(&buf, fmt.Sprintf("UID:%s@%s", sanitizeICalValue(c.ID), hostDomain))
+		foldICalLine(&buf, fmt.Sprintf("DTSTAMP:%s", nowStamp))
+		foldICalLine(&buf, fmt.Sprintf("SUMMARY:%s", escapedSummary))
+		foldICalLine(&buf, fmt.Sprintf("DESCRIPTION:%s", escapedDesc))
+		foldICalLine(&buf, fmt.Sprintf("URL:%s", sanitizeICalValue(c.URL)))
+		foldICalLine(&buf, fmt.Sprintf("LOCATION:%s", escapedLoc))
+		foldICalLine(&buf, fmt.Sprintf("DTSTART:%s", c.StartTime.UTC().Format("20060102T150405Z")))
+		foldICalLine(&buf, fmt.Sprintf("DTEND:%s", c.EndTime.UTC().Format("20060102T150405Z")))
+		foldICalLine(&buf, "BEGIN:VALARM")
+		foldICalLine(&buf, "TRIGGER:-PT30M")
+		foldICalLine(&buf, "ACTION:DISPLAY")
+		foldICalLine(&buf, "DESCRIPTION:Reminder")
+		foldICalLine(&buf, "END:VALARM")
+		foldICalLine(&buf, "END:VEVENT")
 	}
 
 	if err := rows.Err(); err != nil {
@@ -1045,11 +1138,22 @@ func (h *Handlers) ServeICalFeed(w http.ResponseWriter, r *http.Request) {
 
 	buf.WriteString("END:VCALENDAR\r\n")
 
+	body := buf.String()
+	writeICalResponse(w, body)
+
+	if h.Valkey != nil {
+		if err := h.Valkey.Set(r.Context(), cacheKey, body, 10*time.Minute).Err(); err != nil {
+			slog.Error("failed to cache ical feed", "user_id", userID, "error", err)
+		}
+	}
+}
+
+func writeICalResponse(w http.ResponseWriter, body string) {
 	w.Header().Set("Content-Type", "text/calendar; charset=utf-8")
 	w.Header().Set("Content-Disposition", "inline; filename=\"contestsync.ics\"")
 	w.Header().Set("Cache-Control", "private, no-cache, no-store, must-revalidate")
 	w.WriteHeader(http.StatusOK)
-	w.Write([]byte(buf.String()))
+	w.Write([]byte(body))
 }
 func generateRandomString(n int) (string, error) {
 	b := make([]byte, n)

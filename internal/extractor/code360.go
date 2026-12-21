@@ -1,12 +1,13 @@
 package extractor
 
 import (
+	"context"
 	"encoding/json"
 	"time"
 )
 
-func FetchCode360Contests() ([]Contest, error) {
-	body, err := fetchJSON("GET", "https://www.naukri.com/code360/api/v4/public_section/contest_list", nil)
+func FetchCode360Contests(ctx context.Context) ([]Contest, error) {
+	body, err := fetchJSON(ctx, "GET", "https://www.naukri.com/code360/api/v4/public_section/contest_list", nil)
 	if err != nil {
 		return nil, err
 	}

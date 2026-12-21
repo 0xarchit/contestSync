@@ -66,7 +66,17 @@ func (l *localLimiter) allow(ip string, max int, duration time.Duration) bool {
 }
 
 var earlyLimiter = &localLimiter{}
-var globalLimiter = &localLimiter{}
+
+// rateLimitScript increments the per-window counter and only sets the expiry
+// when the key is first created. Refreshing the TTL on every request would
+// keep the window alive forever under sustained traffic.
+var rateLimitScript = redis.NewScript(`
+local current = redis.call("INCR", KEYS[1])
+if current == 1 then
+	redis.call("PEXPIRE", KEYS[1], ARGV[1])
+end
+return current
+`)
 
 func getClientIP(r *http.Request) string {
 	if os.Getenv("TRUST_PROXY") == "true" {
@@ -91,6 +101,7 @@ func getClientIP(r *http.Request) string {
 }
 
 func RateLimitMiddleware(valkeyClient *redis.Client, max int, duration time.Duration) func(http.Handler) http.Handler {
+	local := &localLimiter{}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			ip := getClientIP(r)
@@ -112,26 +123,23 @@ func RateLimitMiddleware(valkeyClient *redis.Client, max int, duration time.Dura
 				}
 				key := "ratelimit:" + scope + ":" + ip
 				ctx := r.Context()
-				pipe := valkeyClient.TxPipeline()
-				incr := pipe.Incr(ctx, key)
-				pipe.Expire(ctx, key, duration)
-				_, err := pipe.Exec(ctx)
+				count, err := rateLimitScript.Run(ctx, valkeyClient, []string{key}, duration.Milliseconds()).Int64()
 				if err == nil {
-					if incr.Val() > int64(max) {
+					if count > int64(max) {
 						w.Header().Set("Retry-After", retryAfter)
 						http.Error(w, `{"error":"too many requests"}`, http.StatusTooManyRequests)
 						return
 					}
 				} else {
 					slog.Error("valkey rate limiter error, falling back to local rate limiter", "error", err)
-					if !globalLimiter.allow(ip, max, duration) {
+					if !local.allow(ip, max, duration) {
 						w.Header().Set("Retry-After", retryAfter)
 						http.Error(w, `{"error":"too many requests"}`, http.StatusTooManyRequests)
 						return
 					}
 				}
 			} else {
-				if !globalLimiter.allow(ip, max, duration) {
+				if !local.allow(ip, max, duration) {
 					w.Header().Set("Retry-After", retryAfter)
 					http.Error(w, `{"error":"too many requests"}`, http.StatusTooManyRequests)
 					return
@@ -218,9 +226,25 @@ func RequireAuth(store sessions.Store) func(http.Handler) http.Handler {
 				http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 				return
 			}
-			session.Options.MaxAge = 86400 * 7
-			if saveErr := session.Save(r, w); saveErr != nil {
-				slog.Error("failed to renew session sliding window", "user_id", userID, "error", saveErr)
+
+			// Sliding expiration, refreshed at most once an hour instead of
+			// rewriting the session store on every request.
+			now := time.Now().Unix()
+			var lastRefresh int64
+			switch v := session.Values["refreshed_at"].(type) {
+			case int64:
+				lastRefresh = v
+			case int:
+				lastRefresh = int64(v)
+			case float64:
+				lastRefresh = int64(v)
+			}
+			if now-lastRefresh > 3600 {
+				session.Options.MaxAge = 86400 * 7
+				session.Values["refreshed_at"] = now
+				if saveErr := session.Save(r, w); saveErr != nil {
+					slog.Error("failed to renew session sliding window", "user_id", userID, "error", saveErr)
+				}
 			}
 			ctx := context.WithValue(r.Context(), ContextKeyUserID, userID)
 			next.ServeHTTP(w, r.WithContext(ctx))

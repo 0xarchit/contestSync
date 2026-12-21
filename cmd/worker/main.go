@@ -78,6 +78,10 @@ func main() {
 	}
 	defer pool.Close()
 
+	if err := db.Migrate(shutdownCtx, pool.WriteDB()); err != nil {
+		log.Fatalf("failed to apply database migrations: %v", err)
+	}
+
 	var valkeyClient *redis.Client
 	if cfg.ValkeyURI != "" {
 		opt, err := redis.ParseURL(cfg.ValkeyURI)
@@ -102,6 +106,7 @@ func main() {
 		AuthProvider:  authProvider,
 		EncryptionKey: cfg.EncryptionKey,
 		Valkey:        valkeyClient,
+		OTel:          otelMetrics,
 	}
 	if tgManager != nil {
 		syncer.OnTelegramEvent = tgManager.TriggerSystemEvent
@@ -112,6 +117,7 @@ func main() {
 		log.Fatalf("failed to initialize queue: %v", err)
 	}
 	defer q.Close()
+	q.OTel = otelMetrics
 	if tgManager != nil {
 		q.OnTelegramEvent = tgManager.TriggerSystemEvent
 	}
@@ -186,13 +192,13 @@ func main() {
 				qErr := q.Health(checkCtx)
 				qLatency := float64(time.Since(qStart).Microseconds()) / 1000.0
 				if qErr != nil {
-					services["kafka"] = map[string]any{"status": "unhealthy", "latency_ms": qLatency, "error": qErr.Error()}
+					services["queue"] = map[string]any{"status": "unhealthy", "latency_ms": qLatency, "error": qErr.Error()}
 					allHealthy = false
 				} else {
-					services["kafka"] = map[string]any{"status": "healthy", "latency_ms": qLatency}
+					services["queue"] = map[string]any{"status": "healthy", "latency_ms": qLatency}
 				}
 			} else {
-				services["kafka"] = map[string]any{"status": "not_configured", "latency_ms": 0.0}
+				services["queue"] = map[string]any{"status": "not_configured", "latency_ms": 0.0}
 			}
 			w.Header().Set("Content-Type", "application/json")
 			status := "ok"
@@ -211,8 +217,13 @@ func main() {
 	})
 
 	srv := &http.Server{
-		Addr:    ":" + cfg.WorkerPort,
-		Handler: mux,
+		Addr:              ":" + cfg.WorkerPort,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
 
 	go func() {
@@ -239,7 +250,9 @@ func main() {
 	}
 
 	slog.Info("draining consumer queue")
-	q.Drain()
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancelDrain()
+	q.DrainContext(drainCtx)
 
 	slog.Info("worker stopped")
 }

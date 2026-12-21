@@ -1,14 +1,15 @@
 package extractor
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"time"
 )
 
-func FetchLeetcodeContests() ([]Contest, error) {
+func FetchLeetcodeContests(ctx context.Context) ([]Contest, error) {
 	query := `{"query":"{allContests{title,titleSlug,startTime,duration}}"}`
-	body, err := fetchJSON("POST", "https://leetcode.com/graphql", []byte(query))
+	body, err := fetchJSON(ctx, "POST", "https://leetcode.com/graphql", []byte(query))
 	if err != nil {
 		return nil, err
 	}

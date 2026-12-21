@@ -3,8 +3,10 @@ package queue
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"strings"
 	stdSync "sync"
 	"time"
@@ -14,17 +16,38 @@ import (
 	"github.com/0xarchit/contestsync/internal/observability"
 	"github.com/0xarchit/contestsync/internal/sync"
 	"github.com/0xarchit/contestsync/models"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	amqp "github.com/rabbitmq/amqp091-go"
+	"github.com/redis/go-redis/v9"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 )
 
 const (
-	QueueExtraction = "extraction-tasks"
-	QueueSync       = "sync-tasks"
+	QueueExtraction    = "extraction-tasks"
+	QueueSync          = "sync-tasks"
+	QueueExtractionDLQ = "extraction-tasks-dlq"
+	QueueSyncDLQ       = "sync-tasks-dlq"
+
+	maxDeliveryRetries = 2
+	extractionLockTTL  = 15 * time.Minute
+	settleGracePeriod  = 30 * time.Second
 )
+
+// errPlatformBusy signals that another process already owns the extraction for
+// this platform. It is not retryable: the work is already being done.
+var errPlatformBusy = errors.New("extraction already running for platform")
+
+// releaseLockScript deletes a lock only when the caller still owns it, so an
+// expired lock re-acquired by another worker is never released by mistake.
+var releaseLockScript = redis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return redis.call("DEL", KEYS[1])
+end
+return 0
+`)
 
 type ExtractionTask struct {
 	Platform   string `json:"platform"`
@@ -51,6 +74,10 @@ type Queue struct {
 	wg              stdSync.WaitGroup
 	mu              stdSync.RWMutex
 	connMu          stdSync.Mutex
+	publishMu       stdSync.Mutex
+	drainMu         stdSync.Mutex
+	draining        bool
+	extracting      stdSync.Map
 	OnTelegramEvent func(event, details string)
 }
 
@@ -111,18 +138,20 @@ func (q *Queue) connectAMQP() error {
 		return fmt.Errorf("failed to open AMQP channel: %w", err)
 	}
 
-	_, err = ch.QueueDeclare(QueueExtraction, true, false, false, false, nil)
-	if err != nil {
-		_ = ch.Close()
-		_ = conn.Close()
-		return fmt.Errorf("failed to declare extraction queue: %w", err)
+	for _, queueName := range []string{QueueExtraction, QueueSync, QueueExtractionDLQ, QueueSyncDLQ} {
+		if _, err := ch.QueueDeclare(queueName, true, false, false, false, nil); err != nil {
+			_ = ch.Close()
+			_ = conn.Close()
+			return fmt.Errorf("failed to declare queue %s: %w", queueName, err)
+		}
 	}
 
-	_, err = ch.QueueDeclare(QueueSync, true, false, false, false, nil)
-	if err != nil {
+	// Publisher confirms: without them a broker restart can silently drop a
+	// "persistent" message even though the publish call returned nil.
+	if err := ch.Confirm(false); err != nil {
 		_ = ch.Close()
 		_ = conn.Close()
-		return fmt.Errorf("failed to declare sync queue: %w", err)
+		return fmt.Errorf("failed to enable publisher confirms: %w", err)
 	}
 
 	q.mu.Lock()
@@ -140,14 +169,17 @@ func (q *Queue) connectAMQP() error {
 	q.useInMemory = false
 	q.mu.Unlock()
 
+	// Serialize with publishers before tearing down the old channel.
+	q.publishMu.Lock()
 	if oldCh != nil {
 		_ = oldCh.Close()
 	}
+	q.publishMu.Unlock()
 	if oldConn != nil {
 		_ = oldConn.Close()
 	}
 
-	slog.Info("successfully connected to CloudAMQP LavinMQ broker")
+	slog.Info("successfully connected to AMQP broker")
 	return nil
 }
 
@@ -163,21 +195,83 @@ func (q *Queue) Health(ctx context.Context) error {
 	return nil
 }
 
-func (q *Queue) PublishExtractionTask(ctx context.Context, platform string) error {
+func (q *Queue) useInMemoryQueue() bool {
 	q.mu.RLock()
-	inMemory := q.useInMemory || q.AMQPChannel == nil || q.AMQPConn == nil || q.AMQPConn.IsClosed()
+	defer q.mu.RUnlock()
+	return q.useInMemory || q.AMQPChannel == nil || q.AMQPConn == nil || q.AMQPConn.IsClosed()
+}
+
+func (q *Queue) isClosedQueue() bool {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	return q.isClosed
+}
+
+// publish sends a persistent message on the shared publish channel and waits
+// for the broker confirm. The channel is shared, so publishing is serialized.
+func (q *Queue) publish(ctx context.Context, queueName string, body []byte) error {
+	q.publishMu.Lock()
+	defer q.publishMu.Unlock()
+
+	q.mu.RLock()
 	ch := q.AMQPChannel
 	q.mu.RUnlock()
+	if ch == nil || ch.IsClosed() {
+		return fmt.Errorf("AMQP channel is unavailable")
+	}
 
-	if inMemory {
-		select {
-		case q.extractionCh <- platform:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-			return fmt.Errorf("in-memory extraction queue is full")
-		}
+	dc, err := ch.PublishWithDeferredConfirmWithContext(ctx, "", queueName, false, false, amqp.Publishing{
+		ContentType:  "application/json",
+		DeliveryMode: amqp.Persistent,
+		Body:         body,
+	})
+	if err != nil {
+		return err
+	}
+	if dc == nil {
+		return nil
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	acked, err := dc.WaitContext(waitCtx)
+	if err != nil {
+		return fmt.Errorf("waiting for publisher confirm: %w", err)
+	}
+	if !acked {
+		return fmt.Errorf("broker rejected published message")
+	}
+	return nil
+}
+
+func pushExtraction(ch chan string, platform string, ctx context.Context) error {
+	select {
+	case ch <- platform:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+		return fmt.Errorf("in-memory extraction queue is full")
+	}
+}
+
+func pushSync(ch chan int, userID int, ctx context.Context) error {
+	select {
+	case ch <- userID:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+		return fmt.Errorf("in-memory sync queue is full")
+	}
+}
+
+func (q *Queue) PublishExtractionTask(ctx context.Context, platform string) error {
+	if q.isClosedQueue() {
+		return fmt.Errorf("queue is closed")
+	}
+	if q.useInMemoryQueue() {
+		return pushExtraction(q.extractionCh, platform, ctx)
 	}
 
 	task := ExtractionTask{Platform: platform}
@@ -185,36 +279,21 @@ func (q *Queue) PublishExtractionTask(ctx context.Context, platform string) erro
 	if err != nil {
 		return err
 	}
-
-	return ch.PublishWithContext(
-		ctx,
-		"",
-		QueueExtraction,
-		false,
-		false,
-		amqp.Publishing{
-			ContentType:  "application/json",
-			DeliveryMode: amqp.Persistent,
-			Body:         val,
-		},
-	)
+	if err := q.publish(ctx, QueueExtraction, val); err != nil {
+		// Degraded broker: keep the task in-process instead of losing it. The
+		// in-memory consumers are always running.
+		slog.Warn("failed to publish extraction task to AMQP; buffering in-process", "platform", platform, "error", err)
+		return pushExtraction(q.extractionCh, platform, ctx)
+	}
+	return nil
 }
 
 func (q *Queue) PublishSyncTask(ctx context.Context, userID int) error {
-	q.mu.RLock()
-	inMemory := q.useInMemory || q.AMQPChannel == nil || q.AMQPConn == nil || q.AMQPConn.IsClosed()
-	ch := q.AMQPChannel
-	q.mu.RUnlock()
-
-	if inMemory {
-		select {
-		case q.syncCh <- userID:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-			return fmt.Errorf("in-memory sync queue is full")
-		}
+	if q.isClosedQueue() {
+		return fmt.Errorf("queue is closed")
+	}
+	if q.useInMemoryQueue() {
+		return pushSync(q.syncCh, userID, ctx)
 	}
 
 	task := SyncTask{UserID: userID}
@@ -222,19 +301,11 @@ func (q *Queue) PublishSyncTask(ctx context.Context, userID int) error {
 	if err != nil {
 		return err
 	}
-
-	return ch.PublishWithContext(
-		ctx,
-		"",
-		QueueSync,
-		false,
-		false,
-		amqp.Publishing{
-			ContentType:  "application/json",
-			DeliveryMode: amqp.Persistent,
-			Body:         val,
-		},
-	)
+	if err := q.publish(ctx, QueueSync, val); err != nil {
+		slog.Warn("failed to publish sync task to AMQP; buffering in-process", "user_id", userID, "error", err)
+		return pushSync(q.syncCh, userID, ctx)
+	}
+	return nil
 }
 
 func (q *Queue) InvalidateContestsCache(ctx context.Context, platform string) error {
@@ -246,14 +317,16 @@ func (q *Queue) InvalidateContestsCache(ctx context.Context, platform string) er
 }
 
 func (q *Queue) StartConsumers(ctx context.Context, cfg *config.Config) {
-	if !q.amqpConfigured {
-		go q.consumeExtractionInMemory(ctx)
-		go q.consumeSyncInMemory(ctx)
-		return
-	}
+	// The process-local fallback channels must always be drained: publishes
+	// land there whenever AMQP is unconfigured or temporarily disconnected,
+	// and without consumers those tasks would be stranded forever.
+	go q.consumeExtractionInMemory(ctx)
+	go q.consumeSyncInMemory(ctx)
 
-	go q.runSelfHealingExtractionConsumer(ctx)
-	go q.runSelfHealingSyncConsumer(ctx)
+	if q.amqpConfigured {
+		go q.runSelfHealingExtractionConsumer(ctx)
+		go q.runSelfHealingSyncConsumer(ctx)
+	}
 }
 
 func (q *Queue) runSelfHealingExtractionConsumer(ctx context.Context) {
@@ -304,15 +377,8 @@ func (q *Queue) runSelfHealingExtractionConsumer(ctx context.Context) {
 			continue
 		}
 
-		msgs, err := ch.Consume(
-			QueueExtraction,
-			"extraction-consumer",
-			false,
-			false,
-			false,
-			false,
-			nil,
-		)
+		tag := "extraction-consumer-" + uuid.NewString()[:8]
+		msgs, err := ch.Consume(QueueExtraction, tag, false, false, false, false, nil)
 		if err != nil {
 			slog.Warn("failed to start AMQP extraction consumer, reconnecting...", "error", err)
 			_ = ch.Close()
@@ -321,86 +387,29 @@ func (q *Queue) runSelfHealingExtractionConsumer(ctx context.Context) {
 			continue
 		}
 
-		slog.Info("started AMQP extraction consumer")
-		sem := make(chan struct{}, 3)
-		active := true
-
-		for active {
-			select {
-			case msg, ok := <-msgs:
-				if !ok {
-					slog.Warn("AMQP extraction consumer channel closed, restarting consumer...")
-					active = false
-					continue
-				}
-
-				var task ExtractionTask
-				if err := json.Unmarshal(msg.Body, &task); err != nil {
-					slog.Error("failed to unmarshal extraction task", "error", err)
-					if nackErr := msg.Nack(false, false); nackErr != nil {
-						slog.Error("failed to nack invalid extraction task payload", "error", nackErr)
-					}
-					continue
-				}
-
-				sem <- struct{}{}
-				q.wg.Add(1)
-				go func(d amqp.Delivery, t ExtractionTask) {
-					defer q.wg.Done()
-					defer func() { <-sem }()
-					if err := q.handleExtraction(ctx, t.Platform); err != nil {
-						slog.Error("extraction task failed in consumer", "platform", t.Platform, "retry_count", t.RetryCount, "error", err)
-						if t.RetryCount < 2 {
-							t.RetryCount++
-							retryBody, mErr := json.Marshal(t)
-							if mErr != nil {
-								slog.Error("failed to marshal extraction retry task", "error", mErr)
-								_ = d.Nack(false, true)
-								return
-							}
-
-							q.mu.RLock()
-							pubCh := q.AMQPChannel
-							q.mu.RUnlock()
-
-							if pubCh == nil || pubCh.IsClosed() {
-								slog.Error("cannot republish extraction retry task: channel closed")
-								_ = d.Nack(false, true)
-								return
-							}
-
-							if pubErr := pubCh.PublishWithContext(ctx, "", QueueExtraction, false, false, amqp.Publishing{
-								ContentType:  "application/json",
-								DeliveryMode: amqp.Persistent,
-								Body:         retryBody,
-							}); pubErr != nil {
-								slog.Error("failed to publish extraction retry task", "error", pubErr)
-								_ = d.Nack(false, true)
-								return
-							}
-						} else {
-							slog.Warn("extraction task exhausted all retries, discarding", "platform", t.Platform)
-						}
-
-						// Ack current delivery now that retry has been successfully queued or retry budget exhausted
-						if ackErr := d.Ack(false); ackErr != nil {
-							slog.Error("failed to ack failed extraction delivery", "error", ackErr)
-						}
-						return
-					}
-					if ackErr := d.Ack(false); ackErr != nil {
-						slog.Error("failed to ack extraction delivery", "error", ackErr)
-					}
-				}(msg, task)
-
-			case <-ctx.Done():
-				_ = ch.Close()
-				return
+		slog.Info("started AMQP extraction consumer", "tag", tag)
+		q.consumeDeliveries(ctx, ch, msgs, tag, 3, QueueExtraction, QueueExtractionDLQ, func(body []byte) (consumedTask, error) {
+			var t ExtractionTask
+			if err := json.Unmarshal(body, &t); err != nil {
+				return consumedTask{}, err
 			}
-		}
+			return consumedTask{
+				retryCount: t.RetryCount,
+				buildRetry: func(retry int) ([]byte, error) {
+					t.RetryCount = retry
+					return json.Marshal(t)
+				},
+				run: func(taskCtx context.Context) error {
+					return q.handleExtraction(taskCtx, t.Platform)
+				},
+			}, nil
+		})
 
-		_ = ch.Close()
-		time.Sleep(1 * time.Second)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
 	}
 }
 
@@ -452,15 +461,8 @@ func (q *Queue) runSelfHealingSyncConsumer(ctx context.Context) {
 			continue
 		}
 
-		msgs, err := ch.Consume(
-			QueueSync,
-			"sync-consumer",
-			false,
-			false,
-			false,
-			false,
-			nil,
-		)
+		tag := "sync-consumer-" + uuid.NewString()[:8]
+		msgs, err := ch.Consume(QueueSync, tag, false, false, false, false, nil)
 		if err != nil {
 			slog.Warn("failed to start AMQP sync consumer, reconnecting...", "error", err)
 			_ = ch.Close()
@@ -469,86 +471,223 @@ func (q *Queue) runSelfHealingSyncConsumer(ctx context.Context) {
 			continue
 		}
 
-		slog.Info("started AMQP sync consumer")
-		sem := make(chan struct{}, 10)
-		active := true
-
-		for active {
-			select {
-			case msg, ok := <-msgs:
-				if !ok {
-					slog.Warn("AMQP sync consumer channel closed, restarting consumer...")
-					active = false
-					continue
-				}
-
-				var task SyncTask
-				if err := json.Unmarshal(msg.Body, &task); err != nil {
-					slog.Error("failed to unmarshal sync task", "error", err)
-					if nackErr := msg.Nack(false, false); nackErr != nil {
-						slog.Error("failed to nack invalid sync task payload", "error", nackErr)
-					}
-					continue
-				}
-
-				sem <- struct{}{}
-				q.wg.Add(1)
-				go func(d amqp.Delivery, t SyncTask) {
-					defer q.wg.Done()
-					defer func() { <-sem }()
-					if err := q.Syncer.SyncUser(ctx, t.UserID); err != nil {
-						slog.Error("sync failed in consumer", "user_id", t.UserID, "retry_count", t.RetryCount, "error", err)
-						if t.RetryCount < 2 {
-							t.RetryCount++
-							retryBody, mErr := json.Marshal(t)
-							if mErr != nil {
-								slog.Error("failed to marshal sync retry task", "error", mErr)
-								_ = d.Nack(false, true)
-								return
-							}
-
-							q.mu.RLock()
-							pubCh := q.AMQPChannel
-							q.mu.RUnlock()
-
-							if pubCh == nil || pubCh.IsClosed() {
-								slog.Error("cannot republish sync retry task: channel closed")
-								_ = d.Nack(false, true)
-								return
-							}
-
-							if pubErr := pubCh.PublishWithContext(ctx, "", QueueSync, false, false, amqp.Publishing{
-								ContentType:  "application/json",
-								DeliveryMode: amqp.Persistent,
-								Body:         retryBody,
-							}); pubErr != nil {
-								slog.Error("failed to publish sync retry task", "error", pubErr)
-								_ = d.Nack(false, true)
-								return
-							}
-						} else {
-							slog.Warn("sync task exhausted all retries, discarding", "user_id", t.UserID)
-						}
-
-						// Ack current delivery now that retry has been successfully queued or retry budget exhausted
-						if ackErr := d.Ack(false); ackErr != nil {
-							slog.Error("failed to ack failed sync delivery", "error", ackErr)
-						}
-						return
-					}
-					if ackErr := d.Ack(false); ackErr != nil {
-						slog.Error("failed to ack sync delivery", "error", ackErr)
-					}
-				}(msg, task)
-
-			case <-ctx.Done():
-				_ = ch.Close()
-				return
+		slog.Info("started AMQP sync consumer", "tag", tag)
+		q.consumeDeliveries(ctx, ch, msgs, tag, 10, QueueSync, QueueSyncDLQ, func(body []byte) (consumedTask, error) {
+			var t SyncTask
+			if err := json.Unmarshal(body, &t); err != nil {
+				return consumedTask{}, err
 			}
-		}
+			return consumedTask{
+				retryCount: t.RetryCount,
+				buildRetry: func(retry int) ([]byte, error) {
+					t.RetryCount = retry
+					return json.Marshal(t)
+				},
+				run: func(taskCtx context.Context) error {
+					if q.Syncer == nil {
+						return fmt.Errorf("syncer is not configured")
+					}
+					return q.Syncer.SyncUser(taskCtx, t.UserID)
+				},
+			}, nil
+		})
 
-		_ = ch.Close()
-		time.Sleep(1 * time.Second)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+type consumedTask struct {
+	retryCount int
+	buildRetry func(retry int) ([]byte, error)
+	run        func(ctx context.Context) error
+}
+
+// consumeDeliveries owns one consumer session: it dispatches deliveries to
+// handler goroutines, and on shutdown stops new deliveries, waits for the
+// in-flight ones to settle (so their acks reach the broker) and only then
+// closes the channel. Closing first would requeue work that is still running.
+func (q *Queue) consumeDeliveries(
+	ctx context.Context,
+	ch *amqp.Channel,
+	msgs <-chan amqp.Delivery,
+	tag string,
+	concurrency int,
+	queueName, dlqName string,
+	decode func([]byte) (consumedTask, error),
+) {
+	// Task context is intentionally decoupled from the shutdown signal so
+	// in-flight work can finish and ack during graceful shutdown; it is still
+	// bounded by each task's own timeouts.
+	taskCtx := context.WithoutCancel(ctx)
+	sem := make(chan struct{}, concurrency)
+	var inflight stdSync.WaitGroup
+	active := true
+
+	for active {
+		select {
+		case msg, ok := <-msgs:
+			if !ok {
+				slog.Warn("AMQP consumer channel closed, restarting consumer...", "queue", queueName)
+				active = false
+				continue
+			}
+
+			task, err := decode(msg.Body)
+			if err != nil {
+				slog.Error("failed to decode task payload", "queue", queueName, "error", err)
+				q.deadLetter(taskCtx, dlqName, msg.Body)
+				if nackErr := msg.Nack(false, false); nackErr != nil {
+					slog.Error("failed to nack invalid task payload", "queue", queueName, "error", nackErr)
+				}
+				continue
+			}
+
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				active = false
+				continue
+			}
+
+			if !q.trackTask() {
+				<-sem
+				if nackErr := msg.Nack(false, true); nackErr != nil {
+					slog.Error("failed to requeue delivery during drain", "queue", queueName, "error", nackErr)
+				}
+				// Stop consuming: the queue is draining and further deliveries
+				// would only be requeued in a tight loop.
+				active = false
+				continue
+			}
+
+			inflight.Add(1)
+			go func(d amqp.Delivery, t consumedTask) {
+				defer inflight.Done()
+				defer q.wg.Done()
+				defer func() { <-sem }()
+				defer func() {
+					if rec := recover(); rec != nil {
+						slog.Error("panic while handling task", "queue", queueName, "panic", rec, "stack", string(debug.Stack()))
+						if nackErr := d.Nack(false, false); nackErr != nil {
+							slog.Error("failed to nack after panic", "queue", queueName, "error", nackErr)
+						}
+					}
+				}()
+
+				taskErr := t.run(taskCtx)
+				q.settleDelivery(taskCtx, d, queueName, dlqName, t.retryCount, taskErr, t.buildRetry)
+			}(msg, task)
+
+		case <-ctx.Done():
+			active = false
+		}
+	}
+
+	if ctx.Err() != nil {
+		if err := ch.Cancel(tag, false); err != nil {
+			slog.Debug("failed to cancel consumer before shutdown", "queue", queueName, "error", err)
+		}
+	}
+	if !waitTimeout(&inflight, settleGracePeriod) {
+		slog.Warn("timed out waiting for in-flight tasks to settle before closing consumer channel", "queue", queueName)
+	}
+	if err := ch.Close(); err != nil {
+		slog.Debug("failed to close consumer channel", "queue", queueName, "error", err)
+	}
+}
+
+// settleDelivery acks, retries with backoff, or dead-letters a delivery.
+func (q *Queue) settleDelivery(
+	ctx context.Context,
+	d amqp.Delivery,
+	queueName, dlqName string,
+	retryCount int,
+	taskErr error,
+	buildRetry func(int) ([]byte, error),
+) {
+	if taskErr == nil {
+		if err := d.Ack(false); err != nil {
+			slog.Error("failed to ack delivery", "queue", queueName, "error", err)
+		}
+		return
+	}
+
+	// Equivalent work is already running elsewhere: this is not a failure.
+	if errors.Is(taskErr, errPlatformBusy) || errors.Is(taskErr, sync.ErrAlreadySyncing) {
+		slog.Info("task skipped because an equivalent task is already running", "queue", queueName, "reason", taskErr)
+		if err := d.Ack(false); err != nil {
+			slog.Error("failed to ack skipped delivery", "queue", queueName, "error", err)
+		}
+		return
+	}
+
+	if retryCount >= maxDeliveryRetries {
+		slog.Warn("task exhausted all retries, dead-lettering", "queue", queueName, "retry_count", retryCount, "error", taskErr)
+		q.deadLetter(ctx, dlqName, d.Body)
+		if err := d.Ack(false); err != nil {
+			slog.Error("failed to ack exhausted delivery", "queue", queueName, "error", err)
+		}
+		return
+	}
+
+	// Exponential backoff instead of an immediate republish, which used to
+	// ping-pong a failing task between workers in milliseconds.
+	backoff := time.Duration(1<<uint(retryCount)) * 2 * time.Second
+	select {
+	case <-time.After(backoff):
+	case <-ctx.Done():
+		if err := d.Nack(false, true); err != nil {
+			slog.Error("failed to requeue delivery on shutdown", "queue", queueName, "error", err)
+		}
+		return
+	}
+
+	body, err := buildRetry(retryCount + 1)
+	if err != nil {
+		slog.Error("failed to marshal retry task", "queue", queueName, "error", err)
+		q.deadLetter(ctx, dlqName, d.Body)
+		if ackErr := d.Ack(false); ackErr != nil {
+			slog.Error("failed to ack un-marshalable retry task", "queue", queueName, "error", ackErr)
+		}
+		return
+	}
+
+	if err := q.publish(ctx, queueName, body); err != nil {
+		slog.Error("failed to republish retry task", "queue", queueName, "error", err)
+		if nackErr := d.Nack(false, true); nackErr != nil {
+			slog.Error("failed to requeue retry task", "queue", queueName, "error", nackErr)
+		}
+		return
+	}
+	if err := d.Ack(false); err != nil {
+		slog.Error("failed to ack retried delivery", "queue", queueName, "error", err)
+	}
+}
+
+func (q *Queue) deadLetter(ctx context.Context, dlqName string, body []byte) {
+	if dlqName == "" {
+		return
+	}
+	if err := q.publish(ctx, dlqName, body); err != nil {
+		slog.Error("failed to publish dead-lettered task", "dlq", dlqName, "error", err)
+	}
+}
+
+func waitTimeout(wg *stdSync.WaitGroup, timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		return false
 	}
 }
 
@@ -600,12 +739,26 @@ func (q *Queue) consumeExtractionInMemory(ctx context.Context) {
 	for {
 		select {
 		case platform := <-q.extractionCh:
-			sem <- struct{}{}
-			q.wg.Add(1)
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			if !q.trackTask() {
+				<-sem
+				continue
+			}
 			go func(plat string) {
 				defer q.wg.Done()
 				defer func() { <-sem }()
-				q.handleExtraction(ctx, plat)
+				defer func() {
+					if rec := recover(); rec != nil {
+						slog.Error("panic in in-memory extraction consumer", "panic", rec, "stack", string(debug.Stack()))
+					}
+				}()
+				if err := q.handleExtraction(context.WithoutCancel(ctx), plat); err != nil {
+					slog.Error("extraction failed in in-memory consumer", "platform", plat, "error", err)
+				}
 			}(platform)
 		case <-ctx.Done():
 			return
@@ -619,12 +772,28 @@ func (q *Queue) consumeSyncInMemory(ctx context.Context) {
 	for {
 		select {
 		case userID := <-q.syncCh:
-			sem <- struct{}{}
-			q.wg.Add(1)
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			if !q.trackTask() {
+				<-sem
+				continue
+			}
 			go func(uid int) {
 				defer q.wg.Done()
 				defer func() { <-sem }()
-				if err := q.Syncer.SyncUser(ctx, uid); err != nil {
+				defer func() {
+					if rec := recover(); rec != nil {
+						slog.Error("panic in in-memory sync consumer", "panic", rec, "stack", string(debug.Stack()))
+					}
+				}()
+				if q.Syncer == nil {
+					slog.Error("syncer is not configured; dropping in-memory sync task", "user_id", uid)
+					return
+				}
+				if err := q.Syncer.SyncUser(context.WithoutCancel(ctx), uid); err != nil {
 					slog.Error("sync failed in in-memory consumer", "user_id", uid, "error", err)
 				}
 			}(userID)
@@ -634,8 +803,37 @@ func (q *Queue) consumeSyncInMemory(ctx context.Context) {
 	}
 }
 
+// trackTask registers an in-flight task unless the queue is draining. It
+// closes the Add/Wait race that a bare WaitGroup has at shutdown.
+func (q *Queue) trackTask() bool {
+	q.drainMu.Lock()
+	defer q.drainMu.Unlock()
+	if q.draining {
+		return false
+	}
+	q.wg.Add(1)
+	return true
+}
+
 func (q *Queue) Drain() {
+	q.drainMu.Lock()
+	q.draining = true
+	q.drainMu.Unlock()
 	q.wg.Wait()
+}
+
+// DrainContext waits for in-flight tasks up to the context deadline.
+func (q *Queue) DrainContext(ctx context.Context) {
+	done := make(chan struct{})
+	go func() {
+		q.Drain()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		slog.Warn("timed out waiting for in-flight queue tasks to drain")
+	}
 }
 
 func (q *Queue) handleExtraction(ctx context.Context, platform string) error {
@@ -645,8 +843,14 @@ func (q *Queue) handleExtraction(ctx context.Context, platform string) error {
 		return fmt.Errorf("unknown platform: %s", platform)
 	}
 
+	release, acquired := q.acquireExtractionLock(ctx, platform)
+	if !acquired {
+		return errPlatformBusy
+	}
+	defer release()
+
 	slog.Info("processing extraction task", "platform", platform)
-	contests, err := fetcher()
+	contests, err := fetcher(ctx)
 	if err != nil {
 		slog.Error("failed to fetch contests in consumer", "platform", platform, "error", err)
 		return err
@@ -687,11 +891,8 @@ func (q *Queue) handleExtraction(ctx context.Context, platform string) error {
 		}
 	}
 
-	if q.Syncer != nil && q.Syncer.Valkey != nil {
-		cacheKey := models.ContestsCacheKey(platform)
-		if err := q.Syncer.Valkey.Del(ctx, cacheKey).Err(); err != nil {
-			slog.Error("failed to invalidate valkey cache", "platform", platform, "error", err)
-		}
+	if err := q.InvalidateContestsCache(ctx, platform); err != nil {
+		slog.Error("failed to invalidate contests cache", "platform", platform, "error", err)
 	}
 
 	if q.OTel != nil && q.OTel.ExtractionCounter != nil && len(contests) > 0 {
@@ -700,6 +901,36 @@ func (q *Queue) handleExtraction(ctx context.Context, platform string) error {
 
 	q.logDatabaseContestsTelemetry(ctx)
 	return nil
+}
+
+// acquireExtractionLock guarantees a platform is scraped and written by one
+// process at a time. Without it, overlapping cron/boot/admin triggers race the
+// prune statement against each other's upserts.
+func (q *Queue) acquireExtractionLock(ctx context.Context, platform string) (func(), bool) {
+	if q.Syncer != nil && q.Syncer.Valkey != nil {
+		key := models.ExtractionLockKey(platform)
+		owner := uuid.NewString()
+		ok, err := q.Syncer.Valkey.SetNX(ctx, key, owner, extractionLockTTL).Result()
+		if err != nil {
+			slog.Error("failed to acquire extraction lock; continuing without distributed lock", "platform", platform, "error", err)
+			return func() {}, true
+		}
+		if !ok {
+			return nil, false
+		}
+		return func() {
+			releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := releaseLockScript.Run(releaseCtx, q.Syncer.Valkey, []string{key}, owner).Err(); err != nil {
+				slog.Error("failed to release extraction lock", "platform", platform, "error", err)
+			}
+		}, true
+	}
+
+	if _, loaded := q.extracting.LoadOrStore(platform, struct{}{}); loaded {
+		return nil, false
+	}
+	return func() { q.extracting.Delete(platform) }, true
 }
 
 func (q *Queue) logDatabaseContestsTelemetry(ctx context.Context) {
