@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"sort"
+	"time"
 
 	"github.com/0xarchit/contestsync/migrations"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -18,8 +19,30 @@ const migrationAdvisoryLockID int64 = 10949208385547892
 // Migrate applies every embedded SQL migration exactly once, tracked in
 // schema_migrations. It runs on the write pool at startup so fresh
 // deployments no longer require manual SQL.
+//
+// A session-level advisory lock is held on a dedicated connection for the
+// whole run: server and every worker boot at the same time, and concurrent
+// CREATE TABLE IF NOT EXISTS statements race on pg_type even though the
+// statement is "idempotent" (SQLSTATE 23505).
 func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
-	if _, err := pool.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf("acquiring migration connection: %w", err)
+	}
+	defer conn.Release()
+
+	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock($1)", migrationAdvisoryLockID); err != nil {
+		return fmt.Errorf("acquiring migration lock: %w", err)
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := conn.Exec(unlockCtx, "SELECT pg_advisory_unlock($1)", migrationAdvisoryLockID); err != nil {
+			slog.Error("failed to release migration advisory lock", "error", err)
+		}
+	}()
+
+	if _, err := conn.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
 		name TEXT PRIMARY KEY,
 		applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	)`); err != nil {
@@ -37,7 +60,7 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 		if err != nil {
 			return fmt.Errorf("reading migration %s: %w", name, err)
 		}
-		applied, err := applyMigration(ctx, pool, name, string(body))
+		applied, err := applyMigration(ctx, conn, name, string(body))
 		if err != nil {
 			return err
 		}
@@ -48,19 +71,13 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	return nil
 }
 
-func applyMigration(ctx context.Context, pool *pgxpool.Pool, name, body string) (bool, error) {
-	tx, err := pool.Begin(ctx)
+func applyMigration(ctx context.Context, conn *pgxpool.Conn, name, body string) (bool, error) {
+	tx, err := conn.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback(ctx)
 
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", migrationAdvisoryLockID); err != nil {
-		return false, fmt.Errorf("acquiring migration lock: %w", err)
-	}
-
-	// Re-check under the lock: another instance may have applied it while we
-	// were waiting.
 	var exists bool
 	if err := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE name = $1)", name).Scan(&exists); err != nil {
 		return false, fmt.Errorf("checking migration %s: %w", name, err)

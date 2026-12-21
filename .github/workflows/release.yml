@@ -162,7 +162,7 @@ jobs:
               echo "Server Space paused due to inactivity"
               SERVER_STATUS="failure"
               break
-            elif [ "$STAGE_S" = "CRASHED" ] || [ "$STAGE_S" = "ERROR" ] || [ "$STAGE_S" = "BUILD_ERROR" ]; then
+            elif [ "$STAGE_S" = "CRASHED" ] || [ "$STAGE_S" = "ERROR" ] || [ "$STAGE_S" = "RUNTIME_ERROR" ] || [ "$STAGE_S" = "BUILD_ERROR" ]; then
               SERVER_STATUS="failure"
               break
             fi
@@ -255,7 +255,7 @@ jobs:
                   echo "Worker Space $SPACE paused due to inactivity"
                   WORKER_STATUSES["$SPACE"]="failure"
                   ANY_WORKER_FAILED=true
-                elif [ "$STAGE_W" = "CRASHED" ] || [ "$STAGE_W" = "ERROR" ] || [ "$STAGE_W" = "BUILD_ERROR" ]; then
+                elif [ "$STAGE_W" = "CRASHED" ] || [ "$STAGE_W" = "ERROR" ] || [ "$STAGE_W" = "RUNTIME_ERROR" ] || [ "$STAGE_W" = "BUILD_ERROR" ]; then
                   WORKER_STATUSES["$SPACE"]="failure"
                   ANY_WORKER_FAILED=true
                 else

@@ -78,9 +78,8 @@ func main() {
 	}
 	defer pool.Close()
 
-	if err := db.Migrate(shutdownCtx, pool.WriteDB()); err != nil {
-		log.Fatalf("failed to apply database migrations: %v", err)
-	}
+	// Schema migrations are owned by the server process only; workers never
+	// run DDL.
 
 	var valkeyClient *redis.Client
 	if cfg.ValkeyURI != "" {
