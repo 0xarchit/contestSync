@@ -314,6 +314,7 @@ func (h *Handlers) GoogleCallback(w http.ResponseWriter, r *http.Request) {
 
 	scopeVal, _ := token.Extra("scope").(string)
 	hasCalAccess := strings.Contains(scopeVal, "https://www.googleapis.com/auth/calendar")
+	scopeKnown := scopeVal != ""
 
 	encryptedRefreshToken := ""
 	if token.RefreshToken != "" {
@@ -325,12 +326,17 @@ func (h *Handlers) GoogleCallback(w http.ResponseWriter, r *http.Request) {
 
 	var userID int
 	var platforms []string
+	// When the token response does not advertise granted scopes, keep the
+	// stored flag instead of downgrading it to false on a guess.
 	err = h.DB.QueryRow(r.Context(), `
 		INSERT INTO users (google_id, email, refresh_token, has_calendar_access)
 		VALUES ($1, $2, $3, $4)
-		ON CONFLICT (google_id) DO UPDATE SET email = $2, refresh_token = CASE WHEN $3 <> '' THEN $3 ELSE users.refresh_token END, has_calendar_access = $4
+		ON CONFLICT (google_id) DO UPDATE SET
+			email = $2,
+			refresh_token = CASE WHEN $3 <> '' THEN $3 ELSE users.refresh_token END,
+			has_calendar_access = CASE WHEN $5 THEN $4 ELSE users.has_calendar_access END
 		RETURNING id, platforms
-	`, userInfo.ID, userInfo.Email, encryptedRefreshToken, hasCalAccess).Scan(&userID, &platforms)
+	`, userInfo.ID, userInfo.Email, encryptedRefreshToken, hasCalAccess, scopeKnown).Scan(&userID, &platforms)
 
 	if err != nil {
 		slog.Error("failed to upsert user", "error", err)
@@ -515,6 +521,14 @@ func (h *Handlers) ValidateCalendarAccess(w http.ResponseWriter, r *http.Request
 		"valid": true,
 		"code":  "success",
 	}
+	// Self-heal a stale permission flag once Google confirms the grant.
+	if _, err := h.DB.Exec(r.Context(), "UPDATE users SET has_calendar_access = TRUE WHERE id = $1 AND has_calendar_access = FALSE", userID); err != nil {
+		slog.Error("failed to update has_calendar_access after successful validation", "user_id", userID, "error", err)
+	} else if h.Valkey != nil {
+		if err := h.Valkey.Del(r.Context(), models.UserCacheKey(userID)).Err(); err != nil {
+			slog.Error("failed to invalidate user cache after calendar validation", "user_id", userID, "error", err)
+		}
+	}
 	respond(res, 15*time.Minute)
 }
 
@@ -556,13 +570,11 @@ func (h *Handlers) Me(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !cacheFound {
-		readPool := h.ReadDB
-		if readPool == nil {
-			readPool = h.DB
-		}
 		var calendarID sql.NullString
 		var encryptedRefreshToken string
-		err := readPool.QueryRow(r.Context(), "SELECT id, google_id, email, calendar_id, use_dedicated, platforms, COALESCE(refresh_token, ''), has_calendar_access FROM users WHERE id = $1", userID).Scan(
+		// Primary read: this row is the source of truth for auth/permission
+		// state and may have just been updated.
+		err := h.DB.QueryRow(r.Context(), "SELECT id, google_id, email, calendar_id, use_dedicated, platforms, COALESCE(refresh_token, ''), has_calendar_access FROM users WHERE id = $1", userID).Scan(
 			&cachedUser.ID, &cachedUser.GoogleID, &cachedUser.Email, &calendarID, &cachedUser.UseDedicated, &cachedUser.Platforms, &encryptedRefreshToken, &cachedUser.HasCalendarAccess,
 		)
 		if err != nil {
@@ -600,7 +612,7 @@ func (h *Handlers) Me(w http.ResponseWriter, r *http.Request) {
 	userResp.UseDedicated = cachedUser.UseDedicated
 	userResp.Platforms = cachedUser.Platforms
 	userResp.HasCalendarAccess = cachedUser.HasCalendarAccess
-	userResp.RefreshTokenMissing = cachedUser.RefreshToken == "" || !cachedUser.HasCalendarAccess
+	userResp.RefreshTokenMissing = cachedUser.RefreshToken == ""
 	userResp.ICalFeedURL = fmt.Sprintf("/feed/ical?token=%s", feedToken)
 
 	session, err := h.SessionStore.Get(r, "session")
@@ -928,8 +940,10 @@ func (h *Handlers) SavePreferences(w http.ResponseWriter, r *http.Request) {
 		var cachedUser models.CachedUser
 		var calendarID sql.NullString
 		var encryptedRefreshToken string
-		err := h.DB.QueryRow(r.Context(), "SELECT id, google_id, email, calendar_id, use_dedicated, platforms, refresh_token FROM users WHERE id = $1", userID).Scan(
-			&cachedUser.ID, &cachedUser.GoogleID, &cachedUser.Email, &calendarID, &cachedUser.UseDedicated, &cachedUser.Platforms, &encryptedRefreshToken,
+		// Every CachedUser field must be selected: the zero values are written
+		// back into the shared Valkey cache below.
+		err := h.DB.QueryRow(r.Context(), "SELECT id, google_id, email, calendar_id, use_dedicated, platforms, refresh_token, has_calendar_access FROM users WHERE id = $1", userID).Scan(
+			&cachedUser.ID, &cachedUser.GoogleID, &cachedUser.Email, &calendarID, &cachedUser.UseDedicated, &cachedUser.Platforms, &encryptedRefreshToken, &cachedUser.HasCalendarAccess,
 		)
 		if err != nil {
 			slog.Error("failed to fetch current preferences from read db", "user_id", userID, "error", err)

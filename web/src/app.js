@@ -22,6 +22,13 @@ const PLATFORM_COLORS = {
 function renderPlatformCheckboxes(container, platforms, selected) {
   if (!container) return;
   container.innerHTML = "";
+  if (!platforms || platforms.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "loading-state";
+    empty.textContent = "No platforms available right now. Please reload the page.";
+    container.appendChild(empty);
+    return;
+  }
   platforms.forEach((p) => {
     const label = document.createElement("label");
     label.className = "platform-item";
@@ -292,6 +299,7 @@ async function initPreferences() {
   let container = document.getElementById("platforms-list");
   let existingPlatforms = [];
   let hasCalendarAccess = true;
+  let prefsLoaded = false;
 
   const stopFeedSkeleton = (message) => {
     const feedInput = document.getElementById("ical-feed-input");
@@ -320,6 +328,7 @@ async function initPreferences() {
 
     if (meRes.ok) {
       let me = await meRes.json();
+      prefsLoaded = true;
       csrfToken = me.csrf_token || "";
       let emailEl = document.getElementById("user-email");
       if (emailEl && me.email) emailEl.textContent = me.email;
@@ -404,7 +413,22 @@ async function initPreferences() {
         stopFeedSkeleton("No feed link available");
       }
 
-      hasCalendarAccess = me.has_calendar_access !== false && !me.refresh_token_missing;
+      hasCalendarAccess = !me.refresh_token_missing;
+      // A stored "no calendar access" flag can be stale. If we do have a
+      // refresh token, ask the backend to validate it for real (this also
+      // heals the stored flag when Google confirms the grant).
+      if (hasCalendarAccess && me.has_calendar_access === false) {
+        try {
+          const vRes = await fetch("/auth/calendar/validate", { credentials: "same-origin" });
+          if (vRes.ok) {
+            const v = await vRes.json();
+            hasCalendarAccess = v.valid === true;
+          }
+        } catch (e) {
+          // Network hiccup: don't block the user on it.
+          console.warn("Calendar validation check failed", e);
+        }
+      }
       let submitBtn = document.querySelector('#pref-form button[type="submit"]');
 
       if (!hasCalendarAccess) {
@@ -432,6 +456,10 @@ async function initPreferences() {
   if (form) {
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (!prefsLoaded) {
+        showToast("Your preferences could not be loaded. Reload the page before saving.", "error");
+        return;
+      }
       let submitBtn = form.querySelector('button[type="submit"]');
       let isSaveOnly = submitBtn && submitBtn.textContent.trim() === "Save Preferences";
       submitBtn.disabled = true;
@@ -776,6 +804,10 @@ async function fetchGitHubStars() {
   const elMain = document.getElementById("github-stars-count");
   const elAbout = document.getElementById("github-stars-count-about");
   if (!elMain && !elAbout) return;
+  const fallback = () => {
+    if (elMain) elMain.textContent = "--";
+    if (elAbout) elAbout.textContent = "--";
+  };
   try {
     const res = await fetch(
       "https://api.github.com/repos/0xarchit/contestSync",
@@ -785,10 +817,15 @@ async function fetchGitHubStars() {
       if (data && typeof data.stargazers_count === "number") {
         if (elMain) elMain.textContent = data.stargazers_count;
         if (elAbout) elAbout.textContent = data.stargazers_count;
+      } else {
+        fallback();
       }
+    } else {
+      fallback();
     }
   } catch (e) {
     console.error(e);
+    fallback();
   }
 }
 

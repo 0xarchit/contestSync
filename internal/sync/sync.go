@@ -128,9 +128,10 @@ func (s *Syncer) SyncUser(ctx context.Context, userID int) (retErr error) {
 		var dbEncryptedRefreshToken string
 		// The user row (including the refresh token) may have just been
 		// written by the OAuth callback: read it from the primary to avoid
-		// replica lag.
-		err := s.writePool().QueryRow(ctx, "SELECT id, google_id, email, calendar_id, use_dedicated, platforms, refresh_token FROM users WHERE id = $1", userID).Scan(
-			&cachedUser.ID, &cachedUser.GoogleID, &cachedUser.Email, &dbCalendarID, &cachedUser.UseDedicated, &cachedUser.Platforms, &dbEncryptedRefreshToken,
+		// replica lag. Every CachedUser field must be selected here, otherwise
+		// the zero value poisons the shared cache for /me and preferences.
+		err := s.writePool().QueryRow(ctx, "SELECT id, google_id, email, calendar_id, use_dedicated, platforms, refresh_token, has_calendar_access FROM users WHERE id = $1", userID).Scan(
+			&cachedUser.ID, &cachedUser.GoogleID, &cachedUser.Email, &dbCalendarID, &cachedUser.UseDedicated, &cachedUser.Platforms, &dbEncryptedRefreshToken, &cachedUser.HasCalendarAccess,
 		)
 		if err != nil {
 			return err
